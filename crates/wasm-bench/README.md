@@ -37,6 +37,7 @@ for the host and fail.
 ```sh
 cd crates/wasm-bench
 cargo bench --bench zk_prover   # one bench
+cargo bench --bench common_context  # shared Context::map body (CPU + memory ping-pong)
 cargo bench                     # every bench
 ```
 

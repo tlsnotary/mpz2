@@ -45,6 +45,11 @@ name = "io"
 path = "benches/io.rs"
 harness = false
 
+[[bench]]
+name = "context"
+path = "benches/context.rs"
+harness = false
+
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tokio = { workspace = true, features = [
     "net",

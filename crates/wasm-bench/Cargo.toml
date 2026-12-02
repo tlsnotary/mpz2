@@ -38,6 +38,8 @@ js-sys = { workspace = true }
 getrandom = { workspace = true, features = ["wasm_js"] }
 rand = { workspace = true }
 futures = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] }
+tokio-util = { workspace = true, features = ["compat"] }
 web-spawn = { workspace = true, features = ["no-bundler"] }
 rayon = { workspace = true }
 web-sys = { workspace = true, features = [
@@ -100,3 +102,7 @@ path = "benches/garble-core/garble.rs"
 [[bench]]
 name = "garble_core_evaluate"
 path = "benches/garble-core/evaluate.rs"
+
+[[bench]]
+name = "common_context"
+path = "benches/common/context.rs"
