@@ -1,4 +1,9 @@
-use mpz_core::{Block, commit::HashCommit};
+use mpz_core::{
+    Block,
+    commit::{Decommitment, HashCommit},
+    hash::Hash,
+};
+use rand::{CryptoRng, Rng};
 
 use crate::{
     CointossError,
@@ -25,6 +30,26 @@ impl Sender {
 
         let (decommitment, commitment) = seeds.clone().hash_commit();
 
+        Self::committed(seeds, decommitment, commitment)
+    }
+
+    /// Sends the coin-toss commitment, drawing the nonce from the provided RNG.
+    pub fn send_with_rng<R: Rng + CryptoRng + ?Sized>(
+        self,
+        rng: &mut R,
+    ) -> (Sender<sender_state::Committed>, SenderCommitment) {
+        let sender_state::Initialized { seeds } = self.state;
+
+        let (decommitment, commitment) = seeds.clone().hash_commit_with_rng(rng);
+
+        Self::committed(seeds, decommitment, commitment)
+    }
+
+    fn committed(
+        seeds: Vec<Block>,
+        decommitment: Decommitment<Vec<Block>>,
+        commitment: Hash,
+    ) -> (Sender<sender_state::Committed>, SenderCommitment) {
         (
             Sender {
                 state: sender_state::Committed {
