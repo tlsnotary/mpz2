@@ -49,6 +49,7 @@ harness = false
 name = "context"
 path = "benches/context.rs"
 harness = false
+required-features = ["test-utils"]
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tokio = { workspace = true, features = [

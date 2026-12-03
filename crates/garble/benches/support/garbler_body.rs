@@ -114,7 +114,7 @@ pub async fn record_for_garbler_st(
     circuit: Arc<Circuit>,
     circuit_count: usize,
     seed: u64,
-) -> (Vec<u8>, Delta) {
+) -> (RecordedMtData, Delta) {
     let (mut ctx_gb, mut ctx_ev, recorded) =
         recording_st_context_with_limit(1024 * 1024, max_frame_length(&circuit, circuit_count));
 
@@ -128,7 +128,7 @@ pub async fn record_for_garbler_st(
 
 /// Builds an ST replay context for the garbler.
 pub fn replay_garbler_st(
-    recorded: Vec<u8>,
+    recorded: RecordedMtData,
     circuit: Arc<Circuit>,
     circuit_count: usize,
 ) -> Context {

@@ -3,7 +3,7 @@
 //! Run with:
 //!
 //! ```text
-//! cargo bench -p mpz-common --bench context
+//! cargo bench -p mpz-common --features test-utils --bench context
 //! ```
 //!
 //! Groups:
@@ -11,7 +11,7 @@
 //! - `context/map_cpu/empty`: pure `map` overhead.
 //! - `context/map_cpu/busy`: CPU-bound work per item.
 //! - `context/map_pingpong_mem`: each item sends a message on the context's I/O
-//!   and receives its echo, over an in-memory duplex.
+//!   and receives its echo, over the in-memory mux.
 //! - `context/map_cpu_mt/{empty,busy}`: the same CPU workloads on a `Session`
 //!   backed by a thread pool, using the default concurrency limit.
 //! - `context/map_pingpong_mem_mt`: the ping-pong workload on two pooled
@@ -19,21 +19,17 @@
 //!
 //! The ST map workloads and the in-memory context pair live in
 //! `support/context_body.rs` and are shared verbatim with the browser bench at
-//! `crates/wasm-bench/benches/common/context.rs`. The MT groups additionally
-//! use `support/mem_mux.rs` for mux-backed session streams.
+//! `crates/wasm-bench/benches/common/context.rs`. Both ST and MT groups use the
+//! `test-utils` in-memory mux for root and forked context streams.
 
 use std::{hint::black_box, time::Duration};
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use mpz_common::{Session, ThreadPool};
+use mpz_common::{Session, ThreadPool, mux::test_framed_mux};
 use tokio::runtime::Runtime;
 
 #[path = "support/context_body.rs"]
 mod body;
-#[path = "support/mem_mux.rs"]
-mod mem_mux;
-
-use mem_mux::mem_mux_pair;
 
 fn map_cpu(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
@@ -109,7 +105,7 @@ fn mt_pool(threads: usize) -> ThreadPool {
 }
 
 fn mt_session(threads: usize) -> Session {
-    let (mux, _peer) = mem_mux_pair(64 * 1024);
+    let (mux, _peer) = test_framed_mux(64 * 1024);
     Session::builder()
         .pool(mt_pool(threads))
         .build(mux)
@@ -117,7 +113,7 @@ fn mt_session(threads: usize) -> Session {
 }
 
 fn mt_session_pair(threads: usize) -> (Session, Session) {
-    let (mux_a, mux_b) = mem_mux_pair(64 * 1024);
+    let (mux_a, mux_b) = test_framed_mux(64 * 1024);
     let pool = mt_pool(threads);
 
     let a = Session::builder().pool(pool.clone()).build(mux_a).unwrap();

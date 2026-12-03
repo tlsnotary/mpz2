@@ -1224,8 +1224,6 @@ dependencies = [
  "rand",
  "rayon",
  "serio",
- "tokio",
- "tokio-util",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",

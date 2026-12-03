@@ -20,18 +20,12 @@ use wasm_bindgen_test::{Criterion, Instant, wasm_bindgen_bench, wasm_bindgen_tes
 #[path = "../../../common/benches/support/context_body.rs"]
 #[allow(dead_code)] // MT-only builds don't use `context_pair`.
 mod body;
-
 #[cfg(feature = "rayon")]
 #[path = "../support/pools.rs"]
 mod pools;
-#[cfg(feature = "rayon")]
-#[path = "../../../common/benches/support/mem_mux.rs"]
-mod mem_mux;
 
 #[cfg(feature = "rayon")]
-use mem_mux::mem_mux_pair;
-#[cfg(feature = "rayon")]
-use mpz_common::Session;
+use mpz_common::{Session, mux::test_framed_mux};
 
 wasm_bindgen_test_configure!(run_in_browser);
 
@@ -119,13 +113,13 @@ async fn map_st(_c: &mut Criterion) {
 
 #[cfg(feature = "rayon")]
 fn mt_session() -> Session {
-    let (mux, _peer) = mem_mux_pair(64 * 1024);
+    let (mux, _peer) = test_framed_mux(64 * 1024);
     Session::builder().build(mux).unwrap()
 }
 
 #[cfg(feature = "rayon")]
 fn mt_session_pair() -> (Session, Session) {
-    let (mux_a, mux_b) = mem_mux_pair(64 * 1024);
+    let (mux_a, mux_b) = test_framed_mux(64 * 1024);
 
     (
         Session::builder().build(mux_a).unwrap(),
@@ -160,9 +154,8 @@ async fn map_mt(_c: &mut Criterion) {
                             let mut ctx = session.new_context().unwrap();
                             let items = items.clone();
                             let start = Instant::now();
-                            let out = futures::executor::block_on(body::run_empty_map(
-                                &mut ctx, items,
-                            ));
+                            let out =
+                                futures::executor::block_on(body::run_empty_map(&mut ctx, items));
                             total += start.elapsed();
                             black_box(out);
                         }
@@ -188,9 +181,8 @@ async fn map_mt(_c: &mut Criterion) {
                             let mut ctx = session.new_context().unwrap();
                             let items = items.clone();
                             let start = Instant::now();
-                            let out = futures::executor::block_on(body::run_busy_map(
-                                &mut ctx, items,
-                            ));
+                            let out =
+                                futures::executor::block_on(body::run_busy_map(&mut ctx, items));
                             total += start.elapsed();
                             black_box(out);
                         }

@@ -164,14 +164,12 @@ impl Session {
     pub fn new_context(&self) -> Result<Context, std::io::Error> {
         let index = self.next_context.fetch_add(1, Ordering::Relaxed);
         let id = self.prefix.child(index);
-        let io = self.mux.open(id.as_ref())?;
-        Ok(Context::for_session(
+        Context::for_session(
             id,
-            io,
             self.mux.clone(),
             self.pool.clone(),
             self.concurrency_limit,
-        ))
+        )
     }
 }
 
@@ -348,5 +346,46 @@ mod tests {
         .unwrap();
 
         assert_eq!(a + b, 42);
+    }
+
+    #[test]
+    fn test_cooperative_session_map_with_io() {
+        let (mux_a, mux_b) = test_framed_mux(1024);
+
+        let session_a = Session::builder()
+            .cooperative()
+            .concurrency_limit(2)
+            .build(mux_a)
+            .unwrap();
+        let session_b = Session::builder()
+            .cooperative()
+            .concurrency_limit(2)
+            .build(mux_b)
+            .unwrap();
+
+        let mut ctx_a = session_a.new_context().unwrap();
+        let mut ctx_b = session_b.new_context().unwrap();
+
+        let items_a = vec![1u32, 2, 3, 4];
+        let items_b = vec![10u32, 20, 30, 40];
+
+        let task_a = ctx_a.map(items_a, |ctx, x| {
+            Box::pin(async move {
+                ctx.io_mut().send(x).await.unwrap();
+            })
+        });
+
+        let task_b = ctx_b.map(items_b, |ctx, x| {
+            Box::pin(async move {
+                let received: u32 = ctx.io_mut().next().await.unwrap().unwrap();
+                received + x
+            })
+        });
+
+        let (results_a, results_b) =
+            futures::executor::block_on(futures::future::join(task_a, task_b));
+
+        assert!(results_a.is_ok());
+        assert_eq!(results_b.unwrap(), vec![11, 22, 33, 44]);
     }
 }

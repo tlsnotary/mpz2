@@ -35,7 +35,7 @@ pub fn bench_config() -> FerretConfig {
 /// Recorded data needed for deterministic ST replay.
 pub struct RecordedReceiver {
     /// Recorded bytes from sender -> receiver.
-    pub bytes: Vec<u8>,
+    pub bytes: RecordedMtData,
     /// Seed for `IdealRCOTReceiver`.
     pub cot_recv_seed: u64,
     /// Seed for the Ferret receiver.
@@ -139,7 +139,7 @@ pub async fn record_for_receiver_st(seed: u64, ot_count: usize) -> RecordedRecei
 }
 
 /// Builds an ST replay context for the receiver.
-pub fn replay_receiver_st(recorded: Vec<u8>) -> Context {
+pub fn replay_receiver_st(recorded: RecordedMtData) -> Context {
     replay_st_context(recorded, max_frame_length())
 }
 

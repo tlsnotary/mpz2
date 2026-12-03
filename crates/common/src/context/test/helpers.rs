@@ -1,22 +1,30 @@
 //! Basic test context helpers.
 
-use serio::channel::duplex;
-
 use crate::{
     context::Context,
-    io::Io,
     mux::test_framed_mux,
     session::{Session, SessionBuilder},
     thread_pool::ThreadPool,
 };
 
-/// Creates a pair of single-threaded contexts using memory I/O channels.
+/// Creates a pair of cooperative single-threaded contexts using multiplexed I/O
+/// channels.
 pub fn test_st_context(io_buffer: usize) -> (Context, Context) {
-    let (io_0, io_1) = duplex(io_buffer);
+    let (mux_0, mux_1) = test_framed_mux(io_buffer);
+    let session_0 = SessionBuilder::default()
+        .cooperative()
+        .concurrency_limit(1)
+        .build(mux_0)
+        .unwrap();
+    let session_1 = SessionBuilder::default()
+        .cooperative()
+        .concurrency_limit(1)
+        .build(mux_1)
+        .unwrap();
 
     (
-        Context::from_io(Io::from_channel(io_0)),
-        Context::from_io(Io::from_channel(io_1)),
+        session_0.new_context().unwrap(),
+        session_1.new_context().unwrap(),
     )
 }
 
