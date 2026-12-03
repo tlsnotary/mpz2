@@ -8,10 +8,8 @@ workspace = true
 
 [dependencies]
 mpz-core.workspace = true
+rand.workspace = true
 
 serde.workspace = true
 thiserror.workspace = true
 opaque-debug.workspace = true
-
-[dev-dependencies]
-rand.workspace = true

@@ -5,7 +5,7 @@ use crate::{
     hash::{Hash, SecureHash},
     serialize::CanonicalSerialize,
 };
-use rand::{RngExt, rng};
+use rand::{CryptoRng, Rng, RngExt, rng};
 use serde::{Deserialize, Serialize};
 
 /// Error associated with commitments
@@ -16,14 +16,19 @@ pub enum CommitmentError {
     InvalidDecommitment,
 }
 
-/// A randomly generated 32 byte nonce
+/// A 32 byte commitment nonce.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Nonce([u8; 32]);
 
 impl Nonce {
-    /// Creates a random 32 byte nonce
+    /// Creates a random 32 byte nonce using the provided RNG.
+    fn random_with<R: Rng + CryptoRng + ?Sized>(rng: &mut R) -> Self {
+        Self(rng.random())
+    }
+
+    /// Creates a random 32 byte nonce.
     fn random() -> Self {
-        Self(rng().random())
+        Self::random_with(&mut rng())
     }
 }
 
@@ -45,6 +50,14 @@ where
     pub fn new(data: T) -> Self {
         Self {
             nonce: Nonce::random(),
+            data,
+        }
+    }
+
+    /// Creates a new decommitment with a nonce drawn from the provided RNG.
+    pub fn new_with_rng<R: Rng + CryptoRng + ?Sized>(data: T, rng: &mut R) -> Self {
+        Self {
+            nonce: Nonce::random_with(rng),
             data,
         }
     }
@@ -97,6 +110,18 @@ where
 
         (decommitment, commitment)
     }
+
+    /// Creates a hash commitment to self using a nonce drawn from the provided
+    /// RNG.
+    fn hash_commit_with_rng<R: Rng + CryptoRng + ?Sized>(
+        self,
+        rng: &mut R,
+    ) -> (Decommitment<Self>, Hash) {
+        let decommitment = Decommitment::new_with_rng(self, rng);
+        let commitment = decommitment.commit();
+
+        (decommitment, commitment)
+    }
 }
 
 impl<T> HashCommit for T where T: serde::Serialize {}
@@ -104,6 +129,23 @@ impl<T> HashCommit for T where T: serde::Serialize {}
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::{Block, prg::Prg};
+    use rand::SeedableRng;
+
+    #[test]
+    fn test_commitment_with_rng_is_deterministic() {
+        let message = [0, 1, 2, 3u8];
+        let mut rng_a = Prg::from_seed(Block::ZERO);
+        let mut rng_b = Prg::from_seed(Block::ZERO);
+
+        let (decommitment_a, commitment_a) = message.hash_commit_with_rng(&mut rng_a);
+        let (decommitment_b, commitment_b) = message.hash_commit_with_rng(&mut rng_b);
+
+        assert_eq!(decommitment_a.nonce(), decommitment_b.nonce());
+        assert_eq!(commitment_a, commitment_b);
+        decommitment_a.verify(&commitment_a).unwrap();
+        decommitment_b.verify(&commitment_b).unwrap();
+    }
 
     #[test]
     fn test_commitment_pass() {

@@ -33,6 +33,9 @@ use crate::{
 type Error = ReceiverError;
 type Result<T, E = Error> = core::result::Result<T, E>;
 
+/// PRG stream used to derive LPN seed coin-toss commitment nonces.
+const COMMIT_NONCE_STREAM: u64 = u64::MAX;
+
 #[derive(Debug)]
 struct Queued {
     count: usize,
@@ -170,8 +173,15 @@ where
 
         // Commit to our share of the LPN seed coin-toss. The sender
         // contributes its share before we decommit, so neither party can
-        // bias the seed towards a weak LPN code.
-        let (cointoss, lpn_seed_commitment) = CointossSender::new(vec![self.prg.random()]).send();
+        // bias the seed towards a weak LPN code. The commitment nonce comes
+        // from a dedicated PRG stream so it is reproducible without shifting
+        // the main stream.
+        let lpn_seed_share = self.prg.random();
+        let stream_id = self.prg.stream_id();
+        self.prg.set_stream_id(COMMIT_NONCE_STREAM);
+        let (cointoss, lpn_seed_commitment) =
+            CointossSender::new(vec![lpn_seed_share]).send_with_rng(&mut self.prg);
+        self.prg.set_stream_id(stream_id);
 
         self.state = State::Extending(Extending {
             params,
