@@ -1,3 +1,9 @@
+mod sparse;
+#[cfg(test)]
+pub(crate) mod test;
+
+pub use sparse::SparseStore;
+
 use mpz_core::bitvec::{BitSlice, BitVec};
 use rangeset::ops::Set;
 
