@@ -103,11 +103,11 @@ impl<T: Copy> Store<T> {
         slice
     }
 
-    /// Attempts to set data, returning an error if it is already set.
+    /// Attempts to set data, returning an error if any part is already set.
     #[inline]
     pub fn try_set(&mut self, slice: Slice, data: &[T]) -> Result<()> {
         let range = slice.to_range();
-        if range.is_subset(&self.set) {
+        if !range.is_disjoint(&self.set) {
             return Err(StoreError::AlreadySet(slice));
         } else if range.end > self.items.len() {
             return Err(StoreError::InvalidSlice(slice));
@@ -211,11 +211,11 @@ impl BitStore {
         slice
     }
 
-    /// Attempts to set data, returning an error if it is already set.
+    /// Attempts to set data, returning an error if any part is already set.
     #[inline]
     pub fn try_set(&mut self, slice: Slice, data: &BitSlice) -> Result<()> {
         let range = slice.to_range();
-        if range.is_subset(&self.set) {
+        if !range.is_disjoint(&self.set) {
             return Err(StoreError::AlreadySet(slice));
         } else if range.end > self.bits.len() {
             return Err(StoreError::InvalidSlice(slice));
@@ -260,6 +260,22 @@ mod tests {
     }
 
     #[test]
+    fn test_store_rejects_partial_overlap() {
+        let mut store = Store::new();
+        let range = store.alloc(5);
+        store.try_set(range, &[1; 5]).unwrap();
+
+        // Allocate more so the overlapping range is within the store bounds.
+        store.alloc(5);
+
+        let overlap = Slice::new_unchecked(Ptr::new(3), 4);
+        assert!(matches!(
+            store.try_set(overlap, &[2; 4]),
+            Err(StoreError::AlreadySet(_))
+        ));
+    }
+
+    #[test]
     fn test_bit_store() {
         let mut store = BitStore::new();
         let range = store.alloc(10);
@@ -276,5 +292,21 @@ mod tests {
 
         let range2 = store.alloc(10);
         assert!(!store.is_set(range2));
+    }
+
+    #[test]
+    fn test_bit_store_rejects_partial_overlap() {
+        let mut store = BitStore::new();
+        let range = store.alloc(5);
+        store.try_set(range, &BitVec::from_iter([true; 5])).unwrap();
+
+        // Allocate more so the overlapping range is within the store bounds.
+        store.alloc(5);
+
+        let overlap = Slice::new_unchecked(Ptr::new(3), 4);
+        assert!(matches!(
+            store.try_set(overlap, &BitVec::from_iter([false; 4])),
+            Err(StoreError::AlreadySet(_))
+        ));
     }
 }
