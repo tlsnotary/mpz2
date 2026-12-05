@@ -11,22 +11,61 @@
 # --no-default-features build is not minimal for any of them.
 #
 # Usage:
-#   clippy-no-default.sh              # discover every feature-bearing crate
-#   clippy-no-default.sh -p a -p b    # (or positional names) limit the run
+#   clippy-no-default.sh                        # discover every feature-bearing crate
+#   clippy-no-default.sh -p a -p b              # (or positional names) limit the run
+#   clippy-no-default.sh --exclude mpz-wasm-bench
 #
 # mpz-wasm-bench is wasm-target-only, so it is linted with `--benches` from
 # inside the member: its `.cargo/config.toml` selects the wasm target and
-# `-Zbuild-std`, and cargo only reads it from there.
+# `-Zbuild-std`, and cargo only reads it from there. It therefore always uses
+# nightly, regardless of CLIPPY_TOOLCHAIN.
+#
+# CLIPPY_TOOLCHAIN selects the toolchain for the other crates, so CI can run
+# this lane on stable and still build mpz-wasm-bench on nightly.
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
-if (($#)); then
-    packages=("$@")
-else
+toolchain_args=()
+if [[ -n ${CLIPPY_TOOLCHAIN:-} ]]; then
+    toolchain_args=("+${CLIPPY_TOOLCHAIN}")
+fi
+
+packages=()
+exclude=()
+while (($#)); do
+    case $1 in
+        --exclude)
+            if (($# < 2)); then
+                echo "clippy-no-default: --exclude needs a package name" >&2
+                exit 2
+            fi
+            exclude+=("$2")
+            shift 2
+            ;;
+        -p)
+            if (($# < 2)); then
+                echo "clippy-no-default: -p needs a package name" >&2
+                exit 2
+            fi
+            packages+=("$2")
+            shift 2
+            ;;
+        -*)
+            echo "clippy-no-default: unknown option: $1" >&2
+            exit 2
+            ;;
+        *)
+            packages+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if ((${#packages[@]} == 0)); then
     mapfile -t packages < <(
-        cargo metadata --no-deps --format-version 1 |
+        cargo "${toolchain_args[@]}" metadata --no-deps --format-version 1 |
             python3 -c '
 import json
 import sys
@@ -36,6 +75,21 @@ for pkg in json.load(sys.stdin)["packages"]:
         print(pkg["name"])
 '
     )
+fi
+
+if ((${#exclude[@]})); then
+    filtered=()
+    for pkg in "${packages[@]}"; do
+        skip=0
+        for ex in "${exclude[@]}"; do
+            if [[ $pkg == "$ex" ]]; then
+                skip=1
+                break
+            fi
+        done
+        ((skip)) || filtered+=("$pkg")
+    done
+    packages=("${filtered[@]}")
 fi
 
 if ((${#packages[@]} == 0)); then
@@ -57,7 +111,7 @@ for pkg in "${packages[@]}"; do
             cargo +nightly clippy --benches --no-default-features -- -D warnings); then
             failed+=("$pkg")
         fi
-    elif ! cargo +nightly clippy -p "$pkg" --no-default-features --lib -- -D warnings; then
+    elif ! cargo "${toolchain_args[@]}" clippy -p "$pkg" --no-default-features --lib -- -D warnings; then
         failed+=("$pkg")
     fi
     if [[ -n ${GITHUB_ACTIONS:-} ]]; then

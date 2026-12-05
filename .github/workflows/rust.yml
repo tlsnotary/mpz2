@@ -42,29 +42,65 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Nightly is required: .rustfmt.toml uses unstable options, and clippy
-      # with --all-features builds matrix-transpose's simd-transpose feature,
-      # which needs the nightly-only portable_simd language feature.
-      - name: Install Rust Nightly with rustfmt and clippy
+      # Formatting and almost all lints run on stable. rustfmt.toml no longer
+      # uses unstable options, and matrix-transpose (the only crate that needs
+      # nightly for --all-features via portable_simd) is excluded below.
+      - name: Install Rust Stable with rustfmt and clippy
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly
-          components: rustfmt, clippy, rust-src
-          targets: wasm32-unknown-unknown
+          toolchain: stable
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2.7.7
 
       - name: "Check formatting"
-        run: cargo +nightly fmt --check --all
+        run: cargo +stable fmt --check --all
 
+      # Keep --all-features so the cfg(feature = "...") branches stay covered,
+      # but exclude matrix-transpose so its nightly-only simd-transpose feature
+      # cannot leak into the stable invocation through feature unification.
       - name: Run Clippy
-        run: cargo +nightly clippy --workspace --exclude mpz-wasm-bench --all-targets --all-features -- -D warnings
+        run: cargo +stable clippy --workspace --exclude mpz-wasm-bench --exclude matrix-transpose --all-targets --all-features -- -D warnings
 
-      # `--all-features` selects the MT benches; the `{}` configuration is
-      # covered by the no-default-features lane below.
-      - name: Run Clippy on wasm-bench
+      # Lint matrix-transpose itself on stable, without the nightly feature.
+      - name: Run Clippy on matrix-transpose
+        run: cargo +stable clippy -p matrix-transpose --all-targets -- -D warnings
+
+  clippy_nightly:
+    name: "Clippy (nightly-only targets)"
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Nightly is confined to the two places that actually need it:
+      # matrix-transpose's simd-transpose feature (portable_simd) and
+      # mpz-wasm-bench (wasm target + -Zbuild-std).
+      - name: Install Rust Nightly with clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: nightly
+          components: clippy, rust-src
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2.7.7
+        with:
+          # Own entry: this lane builds the nightly-only feature sets that the
+          # stable lint job deliberately excludes.
+          key: clippy-nightly
+
+      - name: Run Clippy on matrix-transpose with SIMD
+        run: cargo +nightly clippy -p matrix-transpose --all-targets --all-features -- -D warnings
+
+      # Both feature configurations: `{}` compiles the ST benches and `rayon`
+      # the MT ones, so neither invocation covers the other.
+      - name: Run Clippy on wasm-bench (all features)
         working-directory: crates/wasm-bench
         run: cargo +nightly clippy --benches --all-features -- -D warnings
+
+      - name: Run Clippy on wasm-bench (no default features)
+        working-directory: crates/wasm-bench
+        run: cargo +nightly clippy --benches --no-default-features -- -D warnings
 
   clippy_no_default:
     name: "Clippy (no default features)"
@@ -72,14 +108,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # mpz-wasm-bench is included here too, so this lane needs the wasm target
-      # and rust-src (`-Zbuild-std`).
-      - name: Install Rust Nightly with clippy
+      - name: Install Rust Stable with clippy
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly
-          components: clippy, rust-src
-          targets: wasm32-unknown-unknown
+          toolchain: stable
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2.7.7
         with:
@@ -91,8 +124,13 @@ jobs:
       # never compile. One cargo invocation per crate: features are unified
       # across packages selected together, so a single minimal build does not
       # exist for the workspace.
+      #
+      # mpz-wasm-bench is excluded because it needs nightly (-Zbuild-std); it
+      # is linted in the nightly-only job above instead.
       - name: Run Clippy with no default features
-        run: ./scripts/ci/clippy-no-default.sh
+        env:
+          CLIPPY_TOOLCHAIN: stable
+        run: ./scripts/ci/clippy-no-default.sh --exclude mpz-wasm-bench
 
   wasm:
     name: "Build WASM benches"
