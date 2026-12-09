@@ -17,6 +17,7 @@ type Result<T> = core::result::Result<T, MacStoreError>;
 
 /// MAC.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[repr(transparent)]
 pub struct Mac(Block);
 
 impl Mac {
@@ -60,6 +61,14 @@ impl Mac {
         // Safety:
         // Mac is a newtype of block.
         unsafe { &*(slice as *const [Self] as *const [Block]) }
+    }
+
+    /// Converts a mutable slice of MACs to a mutable slice of blocks.
+    #[inline]
+    pub fn as_blocks_mut(slice: &mut [Self]) -> &mut [Block] {
+        // Safety:
+        // Mac is a newtype of block.
+        unsafe { &mut *(slice as *mut [Self] as *mut [Block]) }
     }
 
     /// Converts a `Vec` of blocks to a `Vec` of MACs.
