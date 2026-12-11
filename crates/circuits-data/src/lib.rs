@@ -142,6 +142,59 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "aes")]
+    fn test_aes128_vectors() {
+        use aes::{
+            Aes128,
+            cipher::{BlockCipherEncrypt, KeyInit},
+        };
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        fn aes_128(key: [u8; 16], msg: [u8; 16]) -> [u8; 16] {
+            let aes = Aes128::new_from_slice(&key).unwrap();
+            let mut ciphertext = msg.into();
+            aes.encrypt_block(&mut ciphertext);
+            ciphertext.into()
+        }
+
+        // FIPS 197, Appendix C.1.
+        let key: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let msg: [u8; 16] = core::array::from_fn(|i| (i as u8) * 0x11);
+        let ciphertext: [u8; 16] = evaluate!(AES128, key, msg).unwrap();
+        assert_eq!(
+            ciphertext,
+            [
+                0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4,
+                0xc5, 0x5a
+            ]
+        );
+
+        let mut rng = StdRng::seed_from_u64(1);
+        for _ in 0..64 {
+            let key: [u8; 16] = rng.random();
+            let msg: [u8; 16] = rng.random();
+            let ciphertext: [u8; 16] = evaluate!(AES128, key, msg).unwrap();
+            assert_eq!(ciphertext, aes_128(key, msg));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "sha2")]
+    fn test_sha256_compress_vectors() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        let mut rng = StdRng::seed_from_u64(1);
+        for _ in 0..64 {
+            let msg: [u8; 64] = core::array::from_fn(|_| rng.random());
+            let state: [u32; 8] = rng.random();
+            let output: [u32; 8] = evaluate!(SHA256_COMPRESS, msg, state).unwrap();
+            let mut expected = state;
+            sha2::block_api::compress256(&mut expected, &[msg]);
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[test]
     #[cfg(feature = "blake3")]
     fn test_blake3() {
         let iv = [1u32; 16];
