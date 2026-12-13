@@ -179,6 +179,56 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "aes")]
+    fn test_aes128_split_vectors() {
+        use aes::{
+            Aes128,
+            cipher::{BlockCipherEncrypt, KeyInit},
+        };
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        fn aes_128(key: [u8; 16], msg: [u8; 16]) -> [u8; 16] {
+            let aes = Aes128::new_from_slice(&key).unwrap();
+            let mut ciphertext = msg.into();
+            aes.encrypt_block(&mut ciphertext);
+            ciphertext.into()
+        }
+
+        // FIPS 197, Appendix A.1 / B.
+        let (key, expected_ks, msg, expected_out) = aes_vectors();
+        let ks: [u8; 176] = evaluate!(AES128_KS, key).unwrap();
+        assert_eq!(ks, expected_ks);
+        let out: [u8; 16] = evaluate!(AES128_POST_KS, ks, msg).unwrap();
+        assert_eq!(out, expected_out);
+
+        // FIPS 197, Appendix C.1, all-zero, and all-ones.
+        let fixed_cases = [
+            (
+                core::array::from_fn::<u8, 16, _>(|i| i as u8),
+                core::array::from_fn::<u8, 16, _>(|i| (i as u8) * 0x11),
+            ),
+            ([0u8; 16], [0u8; 16]),
+            ([0xffu8; 16], [0xffu8; 16]),
+        ];
+        for (key, msg) in fixed_cases {
+            let ks: [u8; 176] = evaluate!(AES128_KS, key).unwrap();
+            assert_eq!(&ks[..16], &key);
+            let out: [u8; 16] = evaluate!(AES128_POST_KS, ks, msg).unwrap();
+            assert_eq!(out, aes_128(key, msg));
+        }
+
+        let mut rng = StdRng::seed_from_u64(2);
+        for _ in 0..64 {
+            let key: [u8; 16] = rng.random();
+            let msg: [u8; 16] = rng.random();
+            let ks: [u8; 176] = evaluate!(AES128_KS, key).unwrap();
+            assert_eq!(&ks[..16], &key);
+            let out: [u8; 16] = evaluate!(AES128_POST_KS, ks, msg).unwrap();
+            assert_eq!(out, aes_128(key, msg));
+        }
+    }
+
+    #[test]
     #[cfg(feature = "sha2")]
     fn test_sha256_compress_vectors() {
         use rand::{RngExt, SeedableRng, rngs::StdRng};
