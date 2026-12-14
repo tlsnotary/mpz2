@@ -471,8 +471,7 @@ where
                             evaluate(ctx, store.clone(), call).await?;
 
                         let mut lock = store.lock().await;
-                        lock.set_output(output, &outputs)
-                            .map_err(VmError::memory)?;
+                        lock.set_output(output, &outputs).map_err(VmError::memory)?;
 
                         Ok(())
                     })

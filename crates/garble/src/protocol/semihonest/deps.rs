@@ -204,7 +204,7 @@ mod tests {
         let mut deps = Dependencies::default();
         deps.track_linked(0..128);
 
-        assert!(deps.record_ranges([0..128], 0..128).is_err());
+        assert!(deps.record_ranges(std::iter::once(0..128), 0..128).is_err());
     }
 
     /// A producer reading a consumer of its output is rejected.
@@ -214,10 +214,14 @@ mod tests {
         deps.track_linked(0..128);
 
         // A consumer of the linked output.
-        deps.record_ranges([0..128], 128..256).unwrap();
+        deps.record_ranges(std::iter::once(0..128), 128..256)
+            .unwrap();
 
         // The producer reads the consumer.
-        assert!(deps.record_ranges([128..256], 0..128).is_err());
+        assert!(
+            deps.record_ranges(std::iter::once(128..256), 0..128)
+                .is_err()
+        );
     }
 
     /// Two linked outputs feeding each other are rejected.
@@ -227,8 +231,12 @@ mod tests {
         deps.track_linked(0..128);
         deps.track_linked(128..256);
 
-        deps.record_ranges([128..256], 0..128).unwrap();
-        assert!(deps.record_ranges([0..128], 128..256).is_err());
+        deps.record_ranges(std::iter::once(128..256), 0..128)
+            .unwrap();
+        assert!(
+            deps.record_ranges(std::iter::once(0..128), 128..256)
+                .is_err()
+        );
     }
 
     /// A cycle completed after an output has consumers is rejected.
@@ -239,14 +247,19 @@ mod tests {
         deps.track_linked(128..256);
 
         // A consumer of the first linked output.
-        deps.record_ranges([0..128], 256..384).unwrap();
+        deps.record_ranges(std::iter::once(0..128), 256..384)
+            .unwrap();
 
         // The first producer reads the second linked output.
-        deps.record_ranges([128..256], 0..128).unwrap();
+        deps.record_ranges(std::iter::once(128..256), 0..128)
+            .unwrap();
 
         // The second producer reads the first output's consumer, which only
         // becomes an ancestor of the first output after the producer above.
-        assert!(deps.record_ranges([256..384], 128..256).is_err());
+        assert!(
+            deps.record_ranges(std::iter::once(256..384), 128..256)
+                .is_err()
+        );
     }
 
     /// Chaining two linked outputs is allowed.
@@ -257,10 +270,12 @@ mod tests {
         deps.track_linked(128..256);
 
         // The outer producer reads the inner linked output.
-        deps.record_ranges([0..128], 128..256).unwrap();
+        deps.record_ranges(std::iter::once(0..128), 128..256)
+            .unwrap();
 
         // The inner producer reads raw inputs.
-        deps.record_ranges([256..384], 0..128).unwrap();
+        deps.record_ranges(std::iter::once(256..384), 0..128)
+            .unwrap();
     }
 
     /// Multiple consumers of one linked output are allowed.
@@ -269,9 +284,12 @@ mod tests {
         let mut deps = Dependencies::default();
         deps.track_linked(0..128);
 
-        deps.record_ranges([0..128], 128..256).unwrap();
-        deps.record_ranges([0..128], 256..384).unwrap();
-        deps.record_ranges([384..512], 0..128).unwrap();
+        deps.record_ranges(std::iter::once(0..128), 128..256)
+            .unwrap();
+        deps.record_ranges(std::iter::once(0..128), 256..384)
+            .unwrap();
+        deps.record_ranges(std::iter::once(384..512), 0..128)
+            .unwrap();
     }
 
     /// Empty outputs are ignored.
@@ -280,7 +298,7 @@ mod tests {
         let mut deps = Dependencies::default();
         deps.track_linked(0..0);
 
-        deps.record_ranges([0..0], 0..0).unwrap();
+        deps.record_ranges(std::iter::once(0..0), 0..0).unwrap();
 
         assert!(deps.linked.is_empty());
         assert!(deps.nodes.is_empty());

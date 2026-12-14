@@ -7,7 +7,9 @@ use mpz_common::{Context, Flush};
 use mpz_core::{Block, bitvec::BitVec};
 use mpz_garble_core::GarblerOutput;
 use mpz_memory_core::{
-    DecodeFuture, Memory, Slice, View, binary::Binary, correlated::{Delta, Key},
+    DecodeFuture, Memory, Slice, View,
+    binary::Binary,
+    correlated::{Delta, Key},
 };
 use mpz_ot::cot::COTSender;
 use mpz_vm_core::{Call, CallError, Callable, Execute, Result, VmError};
@@ -453,8 +455,7 @@ where
                             let mut lock = store.lock().await;
                             lock.set_output(output, &output_keys)
                                 .map_err(VmError::memory)?;
-                            lock.mark_output_complete(output)
-                                .map_err(VmError::memory)?;
+                            lock.mark_output_complete(output).map_err(VmError::memory)?;
 
                             Ok(())
                         })

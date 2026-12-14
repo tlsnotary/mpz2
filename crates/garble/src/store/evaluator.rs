@@ -232,7 +232,7 @@ mod tests {
         gb_res.unwrap();
         ev_res.unwrap();
 
-        let _ = store.decode_raw(input).unwrap();
+        drop(store.decode_raw(input).unwrap());
 
         assert!(store.core.wants_flush());
 

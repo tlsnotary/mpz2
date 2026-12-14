@@ -47,9 +47,7 @@ impl<COT> GarblerStore<COT> {
     }
 
     pub(crate) fn set_output_keys(&mut self, slice: Slice, keys: &[Key]) -> Result<(), Error> {
-        self.core
-            .set_output_keys(slice, keys)
-            .map_err(Error::from)
+        self.core.set_output_keys(slice, keys).map_err(Error::from)
     }
 
     pub(crate) fn mark_output_preprocessed(&mut self, slice: Slice) -> Result<(), Error> {
@@ -236,7 +234,7 @@ mod tests {
         store.mark_output_preprocessed(output).unwrap();
         let keys = store.sample_keys(output.len());
         store.set_output(output, &keys).unwrap();
-        let _ = store.decode_raw(output).unwrap();
+        drop(store.decode_raw(output).unwrap());
 
         assert!(store.core.wants_flush());
 

@@ -709,8 +709,14 @@ mod tests {
         // Visible data is sent as MACs to the evaluator and blind data via
         // OT, except on the evaluator where private data is received via OT.
         let (macs, ot) = match role {
-            Role::Garbler => (vec![0..20], vec![20..30]),
-            Role::Evaluator => (vec![0..10, 20..30], vec![10..20]),
+            Role::Garbler => (
+                std::iter::once(0..20).collect::<Vec<_>>(),
+                std::iter::once(20..30).collect::<Vec<_>>(),
+            ),
+            Role::Evaluator => (
+                vec![0..10, 20..30],
+                std::iter::once(10..20).collect::<Vec<_>>(),
+            ),
         };
 
         assert_eq!(view.flush().macs.iter().collect::<Vec<_>>(), macs);
