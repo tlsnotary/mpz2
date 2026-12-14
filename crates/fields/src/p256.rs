@@ -48,7 +48,7 @@ impl PartialOrd for P256 {
 
 impl Ord for P256 {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.as_montgomery().cmp(other.0.as_montgomery())
+        self.canonical().cmp(&other.canonical())
     }
 }
 
