@@ -143,6 +143,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_semihonest_skip_empty_flushes() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let delta = Delta::random(&mut rng);
+
+        let (mut ctx_a, mut ctx_b) = test_st_context(8);
+        let (cot_send, cot_recv) = ideal_cot(delta.into_inner());
+
+        let mut gb = Garbler::new(cot_send, [0u8; 16], delta);
+        let mut ev = Evaluator::new(cot_recv);
+
+        let secret = [42u8; 16];
+
+        let (gb_out, ev_out) = futures::join!(
+            async {
+                // Evaluator input, decoded by the garbler.
+                let input: Array<U8, 16> = gb.alloc().unwrap();
+                gb.mark_blind(input).unwrap();
+
+                let mut decoded = gb.decode(input).unwrap();
+                gb.commit(input).unwrap();
+
+                gb.execute_all(&mut ctx_a).await.unwrap();
+                decoded.try_recv().unwrap().unwrap()
+            },
+            async {
+                let input: Array<U8, 16> = ev.alloc().unwrap();
+                ev.mark_private(input).unwrap();
+                ev.assign(input, secret).unwrap();
+
+                let mut decoded = ev.decode(input).unwrap();
+                ev.commit(input).unwrap();
+
+                ev.execute_all(&mut ctx_b).await.unwrap();
+                decoded.try_recv().unwrap().unwrap()
+            }
+        );
+
+        assert_eq!(gb_out, secret);
+        assert_eq!(ev_out, secret);
+    }
+
+    #[tokio::test]
     async fn test_semihonest_nothing_to_do() {
         let mut rng = StdRng::seed_from_u64(0);
         let delta = Delta::random(&mut rng);
@@ -598,14 +640,14 @@ mod tests {
         ev.commit(ev_key2).unwrap();
 
         // Exchange the decode info; the evaluator then applies the corrupt
-        // label while executing and detects the invalid MAC commitment.
+        // label while executing and detects the invalid output commitment.
         let (gb_res, ev_res) = futures::join!(gb.flush(&mut ctx_a), ev.flush(&mut ctx_b));
         gb_res.unwrap();
         ev_res.unwrap();
 
         let err = ev.execute(&mut ctx_b).await.unwrap_err();
         assert!(
-            err.to_string().contains("MAC commitment"),
+            err.to_string().contains("output commitment"),
             "unexpected error: {err}"
         );
     }

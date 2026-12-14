@@ -63,9 +63,7 @@ pub use macs::{Mac, MacStore, MacStoreError};
 
 use mpz_core::Block;
 
-use blake3::Hasher;
 use rand::{CryptoRng, Rng, RngExt, distr::StandardUniform, prelude::Distribution};
-use serde::{Deserialize, Serialize};
 
 /// Block for public 0 MAC.
 pub(crate) const MAC_ZERO: Block = Block::new([
@@ -186,56 +184,6 @@ impl BitXor<&Delta> for &Block {
     fn bitxor(self, rhs: &Delta) -> Block {
         self ^ rhs.0
     }
-}
-
-/// Commitment to a values MACs.
-///
-/// This is a hash of the MAC for each truth value of a bit.
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
-pub struct MacCommitment(pub(crate) [Block; 2]);
-
-impl MacCommitment {
-    pub fn check(&self, id: u64, value: bool, mac: &Mac) -> Result<(), MacCommitmentError> {
-        let [low, high] = &self.0;
-        let select = &self.0[value as usize];
-
-        // Commitments must be different.
-        if low == high {
-            return Err(MacCommitmentError {
-                id,
-                kind: MacCommitmentErrorKind::Duplicate,
-            });
-        }
-
-        let mut hasher = Hasher::new();
-        hasher.update(&id.to_be_bytes());
-        hasher.update(mac.as_bytes());
-        let out: [u8; 16] = hasher.finalize().as_bytes()[0..16]
-            .try_into()
-            .expect("16 bytes");
-        let expected = Block::from(out);
-        if &expected != select {
-            return Err(MacCommitmentError {
-                id,
-                kind: MacCommitmentErrorKind::Invalid,
-            });
-        }
-
-        Ok(())
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("invalid MAC commitment for id {id}, kind: {kind:?}")]
-pub struct MacCommitmentError {
-    id: u64,
-    kind: MacCommitmentErrorKind,
-}
-
-#[derive(Debug)]
-enum MacCommitmentErrorKind {
-    Duplicate,
-    Invalid,
 }
 
 #[cfg(test)]

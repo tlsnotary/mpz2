@@ -8,14 +8,14 @@ use mpz_core::{Block, bitvec::BitVec};
 use mpz_memory_core::{
     DecodeError, DecodeFuture, DecodeOp, Memory, Slice, View as ViewTrait,
     binary::Binary,
-    correlated::{Mac, MacCommitment, MacCommitmentError, MacStore, MacStoreError},
-    store::{BitStore, Store, StoreError},
+    correlated::{Mac, MacStore, MacStoreError},
+    store::{BitStore, SparseStore, StoreError},
 };
 use mpz_ot_core::cot::{COTReceiver, COTReceiverOutput};
 
 use crate::{
     FlushView,
-    store::{EvaluatorFlush, GarblerFlush, MacProof},
+    store::{EvaluatorFlush, GarblerFlush, MacProof, OutputCommitment, OutputCommitmentError},
     view::{View, ViewError},
 };
 
@@ -38,8 +38,7 @@ pub struct EvaluatorStore<COT> {
     cot: Arc<Mutex<COT>>,
     mac_store: MacStore,
     key_bit_store: BitStore,
-    // TODO: We need a sparse store as this takes up a lot of space.
-    commit_store: Store<MacCommitment>,
+    commit_store: SparseStore<OutputCommitment>,
     data_store: BitStore,
     view: View,
     buffer_decode: Vec<DecodeOp<BitVec>>,
@@ -57,7 +56,7 @@ impl<COT> EvaluatorStore<COT> {
             cot: Arc::new(Mutex::new(cot)),
             mac_store: MacStore::default(),
             key_bit_store: BitStore::default(),
-            commit_store: Store::default(),
+            commit_store: SparseStore::default(),
             data_store: BitStore::default(),
             view: View::new_evaluator(),
             buffer_decode: Vec::default(),
@@ -105,6 +104,7 @@ impl<COT> EvaluatorStore<COT> {
     pub fn set_output(&mut self, slice: Slice, macs: &[Mac]) -> Result<()> {
         self.view.set_output(slice.to_range())?;
         self.mac_store.try_set(slice, macs)?;
+        self.check_commitments()?;
 
         Ok(())
     }
@@ -157,19 +157,28 @@ impl<COT> EvaluatorStore<COT> {
                     *bit ^= mac_bit;
                 });
 
-            let start_id = slice.ptr().as_usize();
-            for (i, ((mac, bit), commitment)) in self
-                .mac_store
-                .try_get(slice)?
-                .iter()
-                .zip(&data)
-                .zip(self.commit_store.try_get(slice)?)
-                .enumerate()
-            {
-                commitment.check((start_id + i) as u64, *bit, mac)?;
-            }
-
             self.data_store.try_set(slice, &data)?;
+        }
+
+        Ok(())
+    }
+
+    /// Checks MACs against commitments indexed by each MAC's pointer bit.
+    fn check_commitments(&mut self) -> Result<()> {
+        let idx = self
+            .mac_store
+            .set_ranges()
+            .intersection(self.commit_store.set_ranges())
+            .into_set();
+
+        for range in idx.iter() {
+            let slice = Slice::from_range_unchecked(range);
+            let start_id = slice.ptr().as_usize();
+            let macs = self.mac_store.try_get(slice)?;
+            let commitments = self.commit_store.try_get(slice)?;
+            for (i, (mac, commitment)) in macs.iter().zip(commitments).enumerate() {
+                commitment.check((start_id + i) as u64, mac)?;
+            }
         }
 
         Ok(())
@@ -278,17 +287,11 @@ where
             }
         }
 
-        // Receive the decode info.
+        // Receive the decode info (key bits).
         if key_bits.len() != self.view.flush().decode_info.len() {
             return Err(ErrorRepr::IncorrectDecodeCount {
                 expected: self.view.flush().decode_info.len(),
                 actual: key_bits.len(),
-            }
-            .into());
-        } else if mac_commitments.len() != self.view.flush().decode_info.len() {
-            return Err(ErrorRepr::IncorrectMacCommitmentCount {
-                expected: self.view.flush().decode_info.len(),
-                actual: mac_commitments.len(),
             }
             .into());
         }
@@ -298,12 +301,28 @@ where
             let slice = Slice::from_range_unchecked(range);
             self.key_bit_store
                 .try_set(slice, &key_bits[i..i + slice.len()])?;
+            i += slice.len();
+        }
+
+        // Receive the output commitments.
+        if mac_commitments.len() != self.view.flush().decode_commitments.len() {
+            return Err(ErrorRepr::IncorrectOutputCommitmentCount {
+                expected: self.view.flush().decode_commitments.len(),
+                actual: mac_commitments.len(),
+            }
+            .into());
+        }
+
+        i = 0;
+        for range in self.view.flush().decode_commitments.iter() {
+            let slice = Slice::from_range_unchecked(range);
             self.commit_store
                 .try_set(slice, &mac_commitments[i..i + slice.len()])?;
             i += slice.len();
         }
 
         self.view.complete_flush();
+        self.check_commitments()?;
         self.flush_decode()?;
 
         Ok(())
@@ -422,15 +441,15 @@ enum ErrorRepr {
     #[error("generator sent incorrect number of MACs, expected={expected}, actual={actual}")]
     IncorrectMacCount { expected: usize, actual: usize },
     #[error(
-        "generator sent incorrect number of MAC commitments, expected={expected}, actual={actual}"
+        "generator sent incorrect number of output commitments, expected={expected}, actual={actual}"
     )]
-    IncorrectMacCommitmentCount { expected: usize, actual: usize },
+    IncorrectOutputCommitmentCount { expected: usize, actual: usize },
     #[error(
         "generator sent incorrect number of decoding bits, expected={expected}, actual={actual}"
     )]
     IncorrectDecodeCount { expected: usize, actual: usize },
-    #[error("invalid MAC commitment: {0}")]
-    MacCommitment(#[from] MacCommitmentError),
+    #[error("invalid output commitment: {0}")]
+    OutputCommitment(#[from] OutputCommitmentError),
 }
 
 impl From<MacStoreError> for EvaluatorStoreError {
@@ -457,8 +476,8 @@ impl From<ViewError> for EvaluatorStoreError {
     }
 }
 
-impl From<MacCommitmentError> for EvaluatorStoreError {
-    fn from(err: MacCommitmentError) -> Self {
-        Self(ErrorRepr::MacCommitment(err))
+impl From<OutputCommitmentError> for EvaluatorStoreError {
+    fn from(err: OutputCommitmentError) -> Self {
+        Self(ErrorRepr::OutputCommitment(err))
     }
 }

@@ -1,14 +1,16 @@
 //! Memory stores.
 
+mod commitment;
 mod evaluator;
 mod garbler;
 
+pub use commitment::{OutputCommitment, OutputCommitmentError};
 pub use evaluator::{EvaluatorStore, EvaluatorStoreError};
 pub use garbler::{GarblerStore, GarblerStoreError};
 
 use blake3::Hash;
 use mpz_core::bitvec::BitVec;
-use mpz_memory_core::correlated::{Mac, MacCommitment};
+use mpz_memory_core::correlated::Mac;
 use serde::{Deserialize, Serialize};
 
 /// Flush message sent by the garbler.
@@ -19,8 +21,22 @@ pub struct GarblerFlush {
     macs: Vec<Mac>,
     /// Key bits for decoding.
     key_bits: BitVec,
-    /// MAC commitments sent for decoding.
-    mac_commitments: Vec<MacCommitment>,
+    /// Output commitments sent for decoding.
+    mac_commitments: Vec<OutputCommitment>,
+}
+
+impl GarblerFlush {
+    /// Returns an empty garbler flush.
+    ///
+    /// Used when the garbler only expects the evaluator's MAC proof and has no
+    /// data of its own to send.
+    pub fn empty() -> Self {
+        Self {
+            macs: Vec::new(),
+            key_bits: BitVec::new(),
+            mac_commitments: Vec::new(),
+        }
+    }
 }
 
 /// Flush message sent by the evaluator.
@@ -30,10 +46,23 @@ pub struct EvaluatorFlush {
     mac_proof: Option<MacProof>,
 }
 
+impl EvaluatorFlush {
+    /// Returns an empty evaluator flush.
+    pub fn empty() -> Self {
+        Self { mac_proof: None }
+    }
+
+    /// Returns whether this flush contains a MAC proof.
+    pub fn has_proof(&self) -> bool {
+        self.mac_proof.is_some()
+    }
+}
+
 /// MAC proof sent from the evaluator to the garbler to prove
 /// the output of a circuit.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MacProof {
+    /// MAC pointer bits (`LSB(M)`).
     bits: BitVec,
     proof: Hash,
 }
@@ -45,7 +74,7 @@ mod validation {
     pub(super) struct GarblerFlushUnchecked {
         pub macs: Vec<Mac>,
         pub key_bits: BitVec,
-        pub mac_commitments: Vec<MacCommitment>,
+        pub mac_commitments: Vec<OutputCommitment>,
     }
 
     impl TryFrom<GarblerFlushUnchecked> for GarblerFlush {
@@ -58,10 +87,6 @@ mod validation {
                 mac_commitments,
             } = value;
 
-            if mac_commitments.len() != key_bits.len() {
-                return Err("garbler sent flush with invalid number of MAC commitments".to_string());
-            }
-
             Ok(GarblerFlush {
                 macs,
                 key_bits,
@@ -73,16 +98,53 @@ mod validation {
 
 #[cfg(test)]
 mod tests {
-    use mpz_core::Block;
+    use mpz_core::{Block, bitvec::BitVec};
     use mpz_memory_core::{
-        Array, Memory, MemoryExt, ViewExt,
+        Array, Memory, MemoryExt, Slice, View, ViewExt,
         binary::U8,
-        correlated::{Delta, Key},
+        correlated::{Delta, Key, Mac},
     };
     use mpz_ot_core::ideal::cot::IdealCOT;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     use super::*;
+
+    fn stores() -> (GarblerStore<IdealCOT>, EvaluatorStore<IdealCOT>, Delta) {
+        let mut rng = StdRng::seed_from_u64(0);
+        let delta = Delta::random(&mut rng);
+        let cot = IdealCOT::new(delta.into_inner());
+
+        (
+            GarblerStore::new(rng.random(), delta, cot.clone()),
+            EvaluatorStore::new(cot),
+            delta,
+        )
+    }
+
+    fn output_fixture(
+        gb: &mut GarblerStore<IdealCOT>,
+        ev: &mut EvaluatorStore<IdealCOT>,
+        delta: &Delta,
+        rng: &mut StdRng,
+        value: &BitVec,
+    ) -> (Slice, Slice, Vec<Key>, Vec<Mac>) {
+        let keys = (0..value.len())
+            .map(|_| rng.random::<Key>())
+            .collect::<Vec<_>>();
+        let macs = keys
+            .iter()
+            .zip(value.iter().by_vals())
+            .map(|(key, bit)| key.auth(bit, delta))
+            .collect::<Vec<_>>();
+
+        let gb_slice = gb.alloc_output(value.len());
+        let ev_slice = ev.alloc_output(value.len());
+
+        gb.set_output(gb_slice, &keys).unwrap();
+        ev.mark_output_preprocessed(ev_slice).unwrap();
+
+        (gb_slice, ev_slice, keys, macs)
+    }
 
     #[test]
     fn test_store_decode() {
@@ -195,8 +257,12 @@ mod tests {
 
         assert!(gb.wants_flush());
         assert!(ev.wants_flush());
+        assert!(!gb.flush_view().decode_commitments.is_empty());
+        assert!(!ev.flush_view().decode_commitments.is_empty());
 
         let gen_flush = gb.send_flush().unwrap();
+        assert_eq!(gen_flush.key_bits.len(), 16);
+        assert_eq!(gen_flush.mac_commitments.len(), 16);
         let ev_flush = ev.send_flush().unwrap();
 
         gb.receive_flush(ev_flush).unwrap();
@@ -208,5 +274,168 @@ mod tests {
         // There should be nothing to flush, since the decoding info
         // has already been sent in the first flush.
         assert!(!gb.wants_flush() && !ev.wants_flush());
+    }
+
+    #[test]
+    fn test_store_decode_inputs_send_no_output_commitments() {
+        let (mut gb, mut ev, _delta) = stores();
+        let value = BitVec::repeat(false, 16);
+
+        let gb_slice = gb.alloc_raw(16).unwrap();
+        let ev_slice = ev.alloc_raw(16).unwrap();
+        gb.mark_private_raw(gb_slice).unwrap();
+        ev.mark_blind_raw(ev_slice).unwrap();
+        gb.assign_raw(gb_slice, value.clone()).unwrap();
+        gb.commit_raw(gb_slice).unwrap();
+        ev.commit_raw(ev_slice).unwrap();
+
+        let gen_flush = gb.send_flush().unwrap();
+        assert!(gen_flush.mac_commitments.is_empty());
+        let ev_flush = ev.send_flush().unwrap();
+        gb.receive_flush(ev_flush).unwrap();
+        ev.receive_flush(gen_flush).unwrap();
+
+        let mut gb_fut = gb.decode_raw(gb_slice).unwrap();
+        let mut ev_fut = ev.decode_raw(ev_slice).unwrap();
+
+        assert!(!gb.flush_view().decode_info.is_empty());
+        assert!(gb.flush_view().decode_commitments.is_empty());
+        assert!(!ev.flush_view().decode_info.is_empty());
+        assert!(ev.flush_view().decode_commitments.is_empty());
+
+        let gen_flush = gb.send_flush().unwrap();
+        assert!(!gen_flush.key_bits.is_empty());
+        assert!(gen_flush.mac_commitments.is_empty());
+        let ev_flush = ev.send_flush().unwrap();
+
+        gb.receive_flush(ev_flush).unwrap();
+        ev.receive_flush(gen_flush).unwrap();
+
+        assert_eq!(gb_fut.try_recv().unwrap().unwrap(), value);
+        assert_eq!(ev_fut.try_recv().unwrap().unwrap(), value);
+    }
+
+    #[test]
+    fn test_store_output_commitment_roundtrip() {
+        let (mut gb, mut ev, delta) = stores();
+        let mut rng = StdRng::seed_from_u64(2);
+        let value = BitVec::from_iter((0..16).map(|i| i % 2 == 0));
+
+        let (gb_out, ev_out, _keys, macs) =
+            output_fixture(&mut gb, &mut ev, &delta, &mut rng, &value);
+
+        let mut gb_fut = gb.decode_raw(gb_out).unwrap();
+        let mut ev_fut = ev.decode_raw(ev_out).unwrap();
+
+        assert!(!gb.flush_view().decode_info.is_empty());
+        assert!(!gb.flush_view().decode_commitments.is_empty());
+        assert!(gb.flush_view().has_garbler_payload());
+        assert!(!gb.flush_view().expects_mac_proof());
+
+        // First round: garbler sends key bits and output commitments.
+        let gen_flush = gb.send_flush().unwrap();
+        assert_eq!(gen_flush.key_bits.len(), 16);
+        assert_eq!(gen_flush.mac_commitments.len(), 16);
+        assert!(gen_flush.macs.is_empty());
+
+        let ev_flush = ev.send_flush().unwrap();
+        assert!(!ev_flush.has_proof());
+        gb.receive_flush(ev_flush).unwrap();
+        ev.receive_flush(gen_flush).unwrap();
+
+        gb.mark_output_complete(gb_out).unwrap();
+        ev.set_output(ev_out, &macs).unwrap();
+
+        // Second round: proof-only flush, no new commitments.
+        assert!(!gb.flush_view().has_garbler_payload());
+        assert!(gb.flush_view().decode_commitments.is_empty());
+        assert!(gb.flush_view().expects_mac_proof());
+
+        let gen_flush = gb.send_flush().unwrap();
+        assert!(gen_flush.macs.is_empty());
+        assert!(gen_flush.key_bits.is_empty());
+        assert!(gen_flush.mac_commitments.is_empty());
+
+        let ev_flush = ev.send_flush().unwrap();
+        assert!(ev_flush.has_proof());
+
+        gb.receive_flush(ev_flush).unwrap();
+        ev.receive_flush(gen_flush).unwrap();
+
+        assert_eq!(gb_fut.try_recv().unwrap().unwrap(), value);
+        assert_eq!(ev_fut.try_recv().unwrap().unwrap(), value);
+    }
+
+    #[test]
+    fn test_store_output_commitment_count_mismatch() {
+        let (mut gb, mut ev, delta) = stores();
+        let mut rng = StdRng::seed_from_u64(3);
+        let value = BitVec::repeat(false, 16);
+
+        let (gb_out, ev_out, _keys, _macs) =
+            output_fixture(&mut gb, &mut ev, &delta, &mut rng, &value);
+
+        let _gb_fut = gb.decode_raw(gb_out).unwrap();
+        let _ev_fut = ev.decode_raw(ev_out).unwrap();
+
+        let mut gen_flush = gb.send_flush().unwrap();
+        gen_flush.mac_commitments.pop();
+        let _ev_flush = ev.send_flush().unwrap();
+
+        let err = ev.receive_flush(gen_flush).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("incorrect number of output commitments"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_receive_flush_rejects_invalid_output_commitment() {
+        let (mut gb, mut ev, delta) = stores();
+        let mut rng = StdRng::seed_from_u64(4);
+        let value = BitVec::repeat(false, 16);
+
+        let (gb_out, ev_out, keys, macs) =
+            output_fixture(&mut gb, &mut ev, &delta, &mut rng, &value);
+
+        let _gb_fut = gb.decode_raw(gb_out).unwrap();
+        let _ev_fut = ev.decode_raw(ev_out).unwrap();
+        ev.set_output(ev_out, &macs).unwrap();
+
+        let mut gen_flush = gb.send_flush().unwrap();
+        gen_flush.mac_commitments[0] = OutputCommitment::new(999, &keys[0], &delta);
+        let _ev_flush = ev.send_flush().unwrap();
+
+        let err = ev.receive_flush(gen_flush).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid output commitment"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_set_output_rejects_invalid_mac_for_received_commitment() {
+        let (mut gb, mut ev, delta) = stores();
+        let mut rng = StdRng::seed_from_u64(5);
+        let value = BitVec::repeat(false, 16);
+
+        let (gb_out, ev_out, _keys, mut macs) =
+            output_fixture(&mut gb, &mut ev, &delta, &mut rng, &value);
+
+        let _gb_fut = gb.decode_raw(gb_out).unwrap();
+        let _ev_fut = ev.decode_raw(ev_out).unwrap();
+
+        let gen_flush = gb.send_flush().unwrap();
+        let _ev_flush = ev.send_flush().unwrap();
+        ev.receive_flush(gen_flush).unwrap();
+
+        let pointer = macs[0].pointer();
+        macs[0].set_pointer(!pointer);
+        let err = ev.set_output(ev_out, &macs).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid output commitment"),
+            "unexpected error: {err}"
+        );
     }
 }
