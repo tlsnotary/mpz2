@@ -3,7 +3,7 @@ use mpz_common::{Context, ContextError, Flush};
 use mpz_core::{Block, bitvec::BitVec};
 use mpz_garble_core::{
     Mac,
-    store::{EvaluatorStore as Core, EvaluatorStoreError as CoreError},
+    store::{EvaluatorStore as Core, EvaluatorStoreError as CoreError, GarblerFlush},
 };
 use mpz_memory_core::{DecodeFuture, Memory, Slice, View, binary::Binary};
 use mpz_ot::cot::COTReceiver;
@@ -123,16 +123,26 @@ where
 
     async fn flush(&mut self, ctx: &mut Context) -> Result<(), Self::Error> {
         while self.core.wants_flush() {
+            // Build our reply first (the MAC proof), but only send it after the
+            // garbler's flush has been received and its MACs verified.
+            let expect_garbler_flush = self.core.flush_view().has_garbler_payload();
             let flush = self.core.send_flush()?;
-            let mut cot = self.core.acquire_cot();
-
+            let send_response = flush.has_proof();
             let flush_size = self.core.flush_view().evaluator_flush_size();
             let expected_size = self.core.flush_view().garbler_flush_size();
-            let (flush, ()) = ctx
+            let mut cot = self.core.acquire_cot();
+
+            // Receive the garbler flush concurrently with the COT flush. Both
+            // must complete before verification, since `receive_flush` needs
+            // the COT output to be ready. If the garbler has no payload, it
+            // sends no message and we complete the round locally.
+            let (garbler_flush, ()) = ctx
                 .try_join(
                     move |ctx| {
                         Box::pin(async move {
-                            ctx.io_mut().with_limit(flush_size).send(flush).await?;
+                            if !expect_garbler_flush {
+                                return Ok::<_, Error>(GarblerFlush::empty());
+                            }
 
                             // Adjust the limit to expected size.
                             let limit = ctx.io().limit().max(expected_size);
@@ -147,7 +157,17 @@ where
                 )
                 .await??;
 
-            self.core.receive_flush(flush)?;
+            // Verify the garbler's MACs and commitments before revealing our
+            // MAC proof.
+            self.core.receive_flush(garbler_flush)?;
+
+            if send_response {
+                ctx.io_mut()
+                    .with_limit(flush_size)
+                    .send(flush)
+                    .await
+                    .map_err(Error::from)?;
+            }
         }
 
         Ok(())
@@ -199,13 +219,50 @@ impl From<ContextError> for EvaluatorStoreError {
 
 #[cfg(test)]
 mod tests {
-    use mpz_common::{Flush, context::test_st_context};
+    use mpz_common::{
+        Flush,
+        context::{recording_st_context, test_st_context},
+    };
     use mpz_garble_core::Delta;
+    use mpz_memory_core::{Memory, View};
     use rand::{SeedableRng, rngs::StdRng};
     use serio::codec::{Bincode, Serializer};
 
     use super::*;
     use crate::store::GarblerStore;
+
+    #[tokio::test]
+    async fn payload_only_flush_sends_no_evaluator_message() {
+        let delta = Delta::random(&mut StdRng::seed_from_u64(0));
+        let (cot_gb, cot_ev) = mpz_ot::ideal::cot::ideal_cot(delta.into_inner());
+        let mut gb = GarblerStore::new([0u8; 16], delta, cot_gb);
+        let mut store = EvaluatorStore::new(cot_ev);
+
+        // ctx_ev writes are recorded, so we can see whether the evaluator sent
+        // any bytes back to the garbler.
+        let (mut ctx_gb, mut ctx_ev, recorded) = recording_st_context(1024 * 1024);
+
+        // Garbler input received directly as a MAC by the evaluator.
+        let gb_in = gb.alloc_raw(16).unwrap();
+        let ev_in = store.alloc_raw(16).unwrap();
+        gb.mark_private_raw(gb_in).unwrap();
+        store.mark_blind_raw(ev_in).unwrap();
+        gb.assign_raw(gb_in, BitVec::repeat(false, 16)).unwrap();
+        gb.commit_raw(gb_in).unwrap();
+        store.commit_raw(ev_in).unwrap();
+
+        assert!(gb.wants_flush());
+        assert!(store.wants_flush());
+
+        let (gb_res, ev_res) = futures::join!(gb.flush(&mut ctx_gb), store.flush(&mut ctx_ev));
+        gb_res.unwrap();
+        ev_res.unwrap();
+
+        assert!(
+            recorded.lock().unwrap().is_empty(),
+            "evaluator sent bytes in a payload-only flush"
+        );
+    }
 
     #[tokio::test]
     async fn flush_size_estimate_covers_message() {

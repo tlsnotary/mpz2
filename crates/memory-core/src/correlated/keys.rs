@@ -10,7 +10,7 @@ use rangeset::ops::Set;
 
 use crate::{
     RangeSet, Slice,
-    correlated::{Delta, MAC_ONE, MAC_ZERO, MacCommitment, macs::Mac},
+    correlated::{Delta, MAC_ONE, MAC_ZERO, macs::Mac},
     store::{Store, StoreError},
 };
 
@@ -39,21 +39,6 @@ impl Key {
         // Setting LSB(key) == 0 to enable the prover to store the authenticated
         // bit in LSB(MAC).
         self.0.set_lsb(false);
-    }
-
-    /// Commits to the MACs of a value.
-    #[inline]
-    pub fn commit(&self, id: u64, delta: &Delta) -> MacCommitment {
-        let macs = [self.0, self.0 ^ delta.as_block()];
-
-        let commitments = macs.map(|mac| {
-            let mut hasher = Hasher::new();
-            hasher.update(&id.to_be_bytes());
-            hasher.update(mac.as_bytes());
-            Block::new(hasher.finalize().as_bytes()[..16].try_into().unwrap())
-        });
-
-        MacCommitment(commitments)
     }
 
     /// Returns a MAC for the given bit.
@@ -249,20 +234,6 @@ impl KeyStore {
             .try_get(slice)
             .map(|keys| keys.iter().map(|key| key.pointer()))
             .map_err(From::from)
-    }
-
-    /// Commits to the MACs of the given slice.
-    pub fn commit(&self, slice: Slice) -> Result<Vec<MacCommitment>> {
-        let start_id = slice.ptr.0;
-        let keys = self.keys.try_get(slice)?;
-
-        let commitments = keys
-            .iter()
-            .enumerate()
-            .map(|(i, key)| key.commit((start_id + i) as u64, &self.delta))
-            .collect();
-
-        Ok(commitments)
     }
 
     /// Authenticates the data, returning MACs.

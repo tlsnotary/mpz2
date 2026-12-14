@@ -14,7 +14,7 @@ use mpz_ot_core::cot::COTSender;
 
 use crate::{
     FlushView,
-    store::{EvaluatorFlush, GarblerFlush, MacProof},
+    store::{EvaluatorFlush, GarblerFlush, MacProof, OutputCommitment},
     view::{View, ViewError},
 };
 
@@ -207,11 +207,18 @@ where
             key_bits.extend(self.key_store.try_get_bits(slice)?);
         }
 
-        // Collect MAC commitments.
-        let mut mac_commitments = Vec::with_capacity(view.decode_info.len());
-        for range in view.decode_info.iter() {
+        // Collect output commitments for every decoded output.
+        let mut mac_commitments = Vec::with_capacity(view.decode_commitments.len());
+        for range in view.decode_commitments.iter() {
             let slice = Slice::from_range_unchecked(range);
-            mac_commitments.extend(self.key_store.commit(slice)?);
+            let start_id = slice.ptr().as_usize();
+            for (i, key) in self.key_store.try_get(slice)?.iter().enumerate() {
+                mac_commitments.push(OutputCommitment::new(
+                    (start_id + i) as u64,
+                    key,
+                    self.key_store.delta(),
+                ));
+            }
         }
 
         let flush = GarblerFlush {

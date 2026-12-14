@@ -4,6 +4,8 @@ use mpz_memory_core::{
 use rangeset::{iter::RangeIterator, ops::Set};
 use serde::{Deserialize, Serialize};
 
+use crate::store::OutputCommitment;
+
 type Range = std::ops::Range<usize>;
 type RangeSet = rangeset::set::RangeSet<usize>;
 type Result<T, E = ViewError> = core::result::Result<T, E>;
@@ -32,6 +34,8 @@ struct OutputView {
 struct DecodeView {
     /// Ranges which have decode info sent.
     decode_info: RangeSet,
+    /// Ranges which have decode commitments sent.
+    commitments: RangeSet,
     /// Ranges which have already been decoded.
     complete: RangeSet,
     /// All ranges which are to be decoded.
@@ -48,6 +52,8 @@ pub struct FlushView {
     pub(crate) ot: RangeSet,
     /// Ranges for which the garbler is to send key bits for decoding.
     pub(crate) decode_info: RangeSet,
+    /// Ranges for which the garbler is to send output commitments for decoding.
+    pub(crate) decode_commitments: RangeSet,
     /// Ranges for which the evaluator is to prove MACs for decoding.
     pub(crate) decode: RangeSet,
 }
@@ -57,10 +63,10 @@ impl FlushView {
     pub fn garbler_flush_size(&self) -> usize {
         let macs = self.macs.len() * Mac::BYTE_SIZE;
         let decode_info = self.decode_info.len().div_ceil(8);
-        let mac_commitments = self.decode_info.len() * Mac::BYTE_SIZE * 2;
+        let commitments = self.decode_commitments.len() * OutputCommitment::BYTE_SIZE;
 
         // Add 1024 bytes of cushion room.
-        macs + decode_info + mac_commitments + 1024
+        macs + decode_info + commitments + 1024
     }
 
     /// Returns the expected evaluator flush size in bytes.
@@ -76,12 +82,22 @@ impl FlushView {
         decode + proof_size + 1024
     }
 
+    /// Returns whether the evaluator is expected to send a MAC proof.
+    pub fn expects_mac_proof(&self) -> bool {
+        !self.decode.is_empty()
+    }
+
+    /// Returns whether the garbler has data to send in this flush.
+    pub fn has_garbler_payload(&self) -> bool {
+        !self.macs.is_empty()
+            || !self.ot.is_empty()
+            || !self.decode_info.is_empty()
+            || !self.decode_commitments.is_empty()
+    }
+
     /// Returns `true` if the flush state is empty.
     pub(crate) fn is_empty(&self) -> bool {
-        self.macs.is_empty()
-            && self.ot.is_empty()
-            && self.decode_info.is_empty()
-            && self.decode.is_empty()
+        !self.has_garbler_payload() && self.decode.is_empty()
     }
 
     /// Clears the flush state.
@@ -89,6 +105,7 @@ impl FlushView {
         self.macs.clear();
         self.ot.clear();
         self.decode_info.clear();
+        self.decode_commitments.clear();
         self.decode.clear();
     }
 }
@@ -226,10 +243,13 @@ impl View {
         }
 
         self.output.preprocessed |= &range;
-        // If marked for decoding, transfer decode info.
-        self.flush.decode_info |= range
-            .intersection(&self.decode.all)
-            .difference(&self.decode.complete);
+        let output = range.intersection(&self.output.all).into_set();
+        // Transfer key bits for decoded outputs.
+        let info = output.intersection(&self.decode.all).into_set();
+        self.flush.decode_info |= info.difference(&self.decode.decode_info);
+        // Transfer commitments for decoded outputs.
+        let commitments = output.intersection(&self.decode.all).into_set();
+        self.flush.decode_commitments |= commitments.difference(&self.decode.commitments);
 
         Ok(())
     }
@@ -243,10 +263,13 @@ impl View {
 
         self.output.preprocessed |= &range;
         self.output.complete |= &range;
-        // If marked for decoding, transfer decode info.
-        self.flush.decode_info |= range
-            .intersection(&self.decode.all)
-            .difference(&self.decode.decode_info);
+        let output = range.intersection(&self.output.all).into_set();
+        // Transfer key bits for decoded outputs.
+        let info = output.intersection(&self.decode.all).into_set();
+        self.flush.decode_info |= info.difference(&self.decode.decode_info);
+        // Transfer commitments for decoded outputs.
+        let commitments = output.intersection(&self.decode.all).into_set();
+        self.flush.decode_commitments |= commitments.difference(&self.decode.commitments);
         // If decoding info transferred, prove MACs.
         self.flush.decode |= range
             .intersection(&self.decode.decode_info)
@@ -317,33 +340,41 @@ impl View {
         // Transfer decode info.
         //
         // Only send decode info for output data and garbler's inputs.
-        let decodable_input = match self.role {
-            Role::Garbler => input.intersection(self.vis.private()),
-            Role::Evaluator => input.intersection(self.vis.blind()),
+        let mut info = match self.role {
+            Role::Garbler => input.intersection(self.vis.private()).into_set(),
+            Role::Evaluator => input.intersection(self.vis.blind()).into_set(),
         };
+        info |= output
+            .intersection(&self.decode.all)
+            .intersection(&self.output.preprocessed)
+            .into_set();
+        self.flush.decode_info |= info.difference(&self.decode.decode_info);
 
-        let decodable = decodable_input.union(output.intersection(&self.output.preprocessed));
-
-        // Only send decode info if it hasn't been sent already.
-        self.flush.decode_info |= decodable.difference(&self.decode.decode_info);
+        // Commitments are only sent for decoded outputs whose encodings exist.
+        let commitments = output
+            .intersection(&self.decode.all)
+            .intersection(&self.output.preprocessed)
+            .into_set();
+        self.flush.decode_commitments |= commitments.difference(&self.decode.commitments);
 
         // Prove MACs.
         //
         // Only prove MACs for output data and evaluator's inputs.
-        match self.role {
-            Role::Garbler => {
-                self.flush.decode |= input
-                    .difference(self.vis.visible())
-                    .intersection(&self.input.complete)
-                    .union(output.intersection(&self.output.complete));
-            }
-            Role::Evaluator => {
-                self.flush.decode |= input
-                    .intersection(self.vis.private())
-                    .intersection(&self.input.complete)
-                    .union(output.intersection(&self.output.complete));
-            }
+        let mut proof = match self.role {
+            Role::Garbler => input
+                .difference(self.vis.visible())
+                .intersection(&self.input.complete)
+                .into_set(),
+            Role::Evaluator => input
+                .intersection(self.vis.private())
+                .intersection(&self.input.complete)
+                .into_set(),
         };
+        proof |= output
+            .intersection(&self.decode.all)
+            .intersection(&self.output.complete)
+            .into_set();
+        self.flush.decode |= proof.difference(&self.decode.complete);
 
         Ok(())
     }
@@ -352,6 +383,7 @@ impl View {
         self.input.complete |= &self.flush.macs;
         self.input.complete |= &self.flush.ot;
         self.decode.decode_info |= &self.flush.decode_info;
+        self.decode.commitments |= &self.flush.decode_commitments;
         self.decode.complete |= &self.flush.decode;
 
         let ready_inputs = self.flush.ot.intersection(&self.decode.all).into_set();
@@ -638,6 +670,7 @@ mod tests {
         // Decoding an output which is not preprocessed transfers no info.
         view.decode(0..10).unwrap();
         assert!(view.flush().decode_info.is_empty());
+        assert!(view.flush().decode_commitments.is_empty());
 
         view.set_preprocessed(0..10).unwrap();
 
@@ -645,6 +678,12 @@ mod tests {
             view.flush().decode_info.iter().collect::<Vec<_>>(),
             vec![0..10]
         );
+        assert_eq!(
+            view.flush().decode_commitments.iter().collect::<Vec<_>>(),
+            vec![0..10]
+        );
+        assert!(!view.flush().expects_mac_proof());
+        assert!(view.flush().has_garbler_payload());
     }
 
     #[rstest]
@@ -663,6 +702,8 @@ mod tests {
             view.flush().decode_info.iter().collect::<Vec<_>>(),
             vec![0..10]
         );
+        // Inputs never receive output commitments.
+        assert!(view.flush().decode_commitments.is_empty());
 
         let mut view = new(role);
         view.alloc_input(10);
@@ -672,6 +713,7 @@ mod tests {
         }
         view.decode(0..10).unwrap();
         assert!(view.flush().decode_info.is_empty());
+        assert!(view.flush().decode_commitments.is_empty());
     }
 
     #[test]
@@ -755,5 +797,74 @@ mod tests {
         view.set_output(0..10).unwrap();
 
         assert_eq!(view.flush().decode.iter().collect::<Vec<_>>(), vec![0..10]);
+    }
+
+    #[rstest]
+    #[case::garbler(Role::Garbler)]
+    #[case::evaluator(Role::Evaluator)]
+    fn test_decode_commitments_not_resent(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_output(10);
+        view.set_preprocessed(0..10).unwrap();
+        view.decode(0..10).unwrap();
+
+        assert_eq!(
+            view.flush().decode_commitments.iter().collect::<Vec<_>>(),
+            vec![0..10]
+        );
+
+        // The first flush sends decode info and commitments.
+        view.complete_flush();
+        assert!(view.flush().decode_commitments.is_empty());
+        assert!(view.flush().decode_info.is_empty());
+
+        // Completing the output only queues the proof; commitments and key
+        // bits are not sent again.
+        view.set_output(0..10).unwrap();
+        assert!(view.flush().decode_commitments.is_empty());
+        assert!(view.flush().decode_info.is_empty());
+        assert_eq!(view.flush().decode.iter().collect::<Vec<_>>(), vec![0..10]);
+
+        // Re-decoding an already decoded output does nothing.
+        view.decode(0..10).unwrap();
+        assert!(view.flush().decode_commitments.is_empty());
+    }
+
+    #[rstest]
+    #[case::garbler(Role::Garbler)]
+    #[case::evaluator(Role::Evaluator)]
+    fn test_flush_payload_and_proof_are_independent(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_input(10);
+        view.mark_private(0..10).unwrap();
+        view.assign(0..10).unwrap();
+        view.commit(0..10).unwrap();
+
+        // Input commitment only has garbler payload (MACs or OT).
+        assert!(view.flush().has_garbler_payload());
+        assert!(!view.flush().expects_mac_proof());
+
+        let mut view = new(role);
+        view.alloc_input(10);
+        view.mark_private(0..10).unwrap();
+        view.assign(0..10).unwrap();
+        view.commit(0..10).unwrap();
+        view.complete_flush();
+        view.decode(0..10).unwrap();
+
+        // Decoding an input can be proof-only or payload-only depending on
+        // which party holds the input.
+        match role {
+            Role::Garbler => {
+                assert!(view.flush().has_garbler_payload());
+                assert!(!view.flush().expects_mac_proof());
+            }
+            Role::Evaluator => {
+                assert!(!view.flush().has_garbler_payload());
+                assert!(view.flush().expects_mac_proof());
+            }
+        }
     }
 }
