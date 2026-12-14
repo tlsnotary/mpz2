@@ -7,6 +7,16 @@ use mpz_memory_core::{Slice, ToRaw};
 pub enum CallError {
     #[error("input length mismatch: expected {expected}, got {actual}")]
     InputLength { expected: usize, actual: usize },
+    #[error("output length mismatch: expected {expected}, got {actual}")]
+    OutputLength { expected: usize, actual: usize },
+    #[error("slice is not an allocated output")]
+    NotOutput,
+    #[error("output already has a producer")]
+    DuplicateOutput,
+    #[error("producer depends on its own output")]
+    CyclicOutput,
+    #[error("output size must be greater than zero")]
+    EmptyOutput,
 }
 
 #[derive(Debug)]

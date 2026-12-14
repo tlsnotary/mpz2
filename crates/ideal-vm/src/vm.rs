@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use mpz_common::{Context, Flush};
 use mpz_core::bitvec::BitVec;
 use mpz_memory_core::{DecodeFuture, Memory, Slice, View, binary::Binary};
-use mpz_vm_core::{Call, Callable, Execute, Result, VmError};
+use mpz_vm_core::{Call, CallError, Callable, Execute, Result, VmError};
 
 use crate::store::Store;
 
@@ -83,9 +83,25 @@ impl View<Binary> for IdealVm {
 
 impl Callable<Binary> for IdealVm {
     fn call_raw(&mut self, call: Call) -> Result<Slice> {
-        let slice = self.store.alloc_output(call.circ().outputs().len());
-        self.call_stack.push((call, slice));
-        Ok(slice)
+        let output = self.alloc_output_raw(call.circ().outputs().len())?;
+        self.call_with_output_raw(call, output)?;
+        Ok(output)
+    }
+
+    fn alloc_output_raw(&mut self, size: usize) -> Result<Slice> {
+        Ok(self.store.alloc_output(size))
+    }
+
+    fn call_with_output_raw(&mut self, call: Call, output: Slice) -> Result<()> {
+        if call.circ().outputs().len() != output.len() {
+            return Err(VmError::call(CallError::OutputLength {
+                expected: call.circ().outputs().len(),
+                actual: output.len(),
+            }));
+        }
+
+        self.call_stack.push((call, output));
+        Ok(())
     }
 }
 

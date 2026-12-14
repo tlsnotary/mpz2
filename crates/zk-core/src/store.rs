@@ -65,7 +65,7 @@ mod tests {
     use blake3::Hasher;
     use mpz_core::bitvec::BitVec;
     use mpz_memory_core::{
-        Array, MemoryExt, ViewExt,
+        Array, Memory, MemoryExt, ViewExt,
         binary::U8,
         correlated::{Delta, Key},
     };
@@ -148,5 +148,24 @@ mod tests {
         let b_v = b_v.try_recv().unwrap().unwrap();
 
         assert_eq!(b_v, [69u8; 16]);
+    }
+
+    #[test]
+    fn test_store_is_output() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let delta = Delta::random(&mut rng);
+
+        let mut prover = ProverStore::new();
+        let mut verifier = VerifierStore::new(delta);
+
+        let prover_input = prover.alloc_raw(16).unwrap();
+        let prover_output = prover.alloc_output(16);
+        assert!(prover.is_output(prover_output));
+        assert!(!prover.is_output(prover_input));
+
+        let verifier_input = verifier.alloc_raw(16).unwrap();
+        let verifier_output = verifier.alloc_output(16);
+        assert!(verifier.is_output(verifier_output));
+        assert!(!verifier.is_output(verifier_input));
     }
 }

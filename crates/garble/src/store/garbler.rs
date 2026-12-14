@@ -38,6 +38,26 @@ impl<COT> GarblerStore<COT> {
         self.core.is_set_keys(slice)
     }
 
+    pub(crate) fn is_output(&self, slice: Slice) -> bool {
+        self.core.is_output(slice)
+    }
+
+    pub(crate) fn sample_keys(&mut self, len: usize) -> Vec<Key> {
+        self.core.sample_keys(len)
+    }
+
+    pub(crate) fn set_output_keys(&mut self, slice: Slice, keys: &[Key]) -> Result<(), Error> {
+        self.core
+            .set_output_keys(slice, keys)
+            .map_err(Error::from)
+    }
+
+    pub(crate) fn mark_output_preprocessed(&mut self, slice: Slice) -> Result<(), Error> {
+        self.core
+            .mark_output_preprocessed(slice)
+            .map_err(Error::from)
+    }
+
     pub(crate) fn try_get_keys(&self, slice: Slice) -> Result<&[Key], Error> {
         self.core.try_get_keys(slice).map_err(Error::from)
     }
@@ -194,5 +214,39 @@ impl From<std::io::Error> for GarblerStoreError {
 impl From<ContextError> for GarblerStoreError {
     fn from(value: ContextError) -> Self {
         GarblerStoreError(ErrorRepr::Context(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rand::{SeedableRng, rngs::StdRng};
+    use serio::codec::{Bincode, Serializer};
+
+    use super::*;
+
+    #[test]
+    fn flush_size_estimate_covers_message() {
+        let delta = Delta::random(&mut StdRng::seed_from_u64(0));
+        let (cot, _) = mpz_ot::ideal::cot::ideal_cot(delta.into_inner());
+        let mut store = GarblerStore::new([0u8; 16], delta, cot);
+
+        // Decoding an output makes the store send decode info and MAC
+        // commitments to the evaluator.
+        let output = store.alloc_output(128 * 1024);
+        store.mark_output_preprocessed(output).unwrap();
+        let keys = store.sample_keys(output.len());
+        store.set_output(output, &keys).unwrap();
+        let _ = store.decode_raw(output).unwrap();
+
+        assert!(store.core.wants_flush());
+
+        let flush = store.core.send_flush().unwrap();
+        let estimate = store.core.flush_view().garbler_flush_size();
+        let actual = Bincode.serialize(&flush).unwrap().len();
+
+        assert!(
+            estimate >= actual,
+            "estimate={estimate} does not cover message size={actual}"
+        );
     }
 }

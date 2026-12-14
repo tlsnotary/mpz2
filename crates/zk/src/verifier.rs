@@ -4,7 +4,7 @@ use mpz_common::{Context, Flush};
 use mpz_core::{Block, bitvec::BitVec};
 use mpz_ot::rcot::{RCOTSender, RCOTSenderOutput};
 use mpz_vm_core::{
-    Call, Callable, Execute, Result as VmResult, VmError,
+    Call, CallError, Callable, Execute, Result as VmResult, VmError,
     memory::{
         DecodeFuture, Memory, Repr, Slice, View,
         binary::Binary,
@@ -292,13 +292,15 @@ where
     }
 }
 
-impl<OT> Callable<Binary> for Verifier<OT>
+impl<OT> Verifier<OT>
 where
     OT: RCOTSender<Block>,
 {
-    fn call_raw(&mut self, call: Call) -> VmResult<Slice> {
-        let output = self.store.alloc_output(call.circ().outputs().len());
-
+    /// Queues a call for execution.
+    ///
+    /// `output` must already be validated by the caller: allocated as an
+    /// output and without another producer.
+    fn push_call(&mut self, call: Call, output: Slice) -> VmResult<()> {
         // Pre-register gate OTs up to the chunk window while calls are
         // submitted (the offline phase), so they can be materialized early.
         // `execute` tops the window up during execution (online).
@@ -326,7 +328,43 @@ where
 
         self.callstack.push((call, output));
 
+        Ok(())
+    }
+}
+
+impl<OT> Callable<Binary> for Verifier<OT>
+where
+    OT: RCOTSender<Block>,
+{
+    fn call_raw(&mut self, call: Call) -> VmResult<Slice> {
+        let output = self.alloc_output_raw(call.circ().outputs().len())?;
+        self.push_call(call, output)?;
         Ok(output)
+    }
+
+    fn alloc_output_raw(&mut self, size: usize) -> VmResult<Slice> {
+        Ok(self.store.alloc_output(size))
+    }
+
+    fn call_with_output_raw(&mut self, call: Call, output: Slice) -> VmResult<()> {
+        if call.circ().outputs().len() != output.len() {
+            return Err(VmError::call(CallError::OutputLength {
+                expected: call.circ().outputs().len(),
+                actual: output.len(),
+            }));
+        }
+
+        if !self.store.is_output(output) {
+            return Err(VmError::call(CallError::NotOutput));
+        }
+
+        // An output is the result of exactly one call; a second producer
+        // would make the dependency graph ambiguous.
+        if self.callstack.iter().any(|(_, queued)| *queued == output) {
+            return Err(VmError::call(CallError::DuplicateOutput));
+        }
+
+        self.push_call(call, output)
     }
 }
 
@@ -390,5 +428,148 @@ where
         self.ot.alloc(slice.len()).map_err(VmError::view)?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mpz_circuits::AES128;
+    use mpz_common::context::test_st_context;
+    use mpz_ot::ideal::rcot::{IdealRCOTSender, ideal_rcot};
+    use mpz_vm_core::{
+        Call, Vm,
+        memory::{
+            Array,
+            binary::{Binary, U8},
+            correlated::Delta,
+        },
+        prelude::*,
+    };
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+    use super::*;
+
+    fn new_verifier(delta: Delta) -> Verifier<IdealRCOTSender> {
+        let mut rng = StdRng::seed_from_u64(0);
+        let (ot, _) = ideal_rcot(rng.random(), delta.into_inner());
+        Verifier::new(VerifierConfig::default(), delta, ot)
+    }
+
+    fn aes_call(a: Array<U8, 16>, b: Array<U8, 16>) -> Call {
+        Call::builder(AES128.clone()).arg(a).arg(b).build().unwrap()
+    }
+
+    #[test]
+    fn test_verifier_is_vm() {
+        fn is_vm<T: Vm<Binary>>() {}
+        is_vm::<Verifier<IdealRCOTSender>>();
+    }
+
+    #[test]
+    fn test_call_into_length_mismatch() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut verifier = new_verifier(Delta::random(&mut rng));
+
+        let key: Array<U8, 16> = verifier.alloc().unwrap();
+        let msg: Array<U8, 16> = verifier.alloc().unwrap();
+        let output: Array<U8, 8> = verifier.alloc_output().unwrap();
+
+        let err = verifier.call_into(aes_call(key, msg), output).unwrap_err();
+
+        assert!(err.to_string().contains("output length mismatch"));
+    }
+
+    #[test]
+    fn test_call_into_rejects_non_output() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut verifier = new_verifier(Delta::random(&mut rng));
+
+        let key: Array<U8, 16> = verifier.alloc().unwrap();
+        let msg: Array<U8, 16> = verifier.alloc().unwrap();
+
+        let err = verifier.call_into(aes_call(key, msg), key).unwrap_err();
+
+        assert!(err.to_string().contains("not an allocated output"));
+    }
+
+    #[test]
+    fn test_call_into_rejects_duplicate_producer() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut verifier = new_verifier(Delta::random(&mut rng));
+
+        let key: Array<U8, 16> = verifier.alloc().unwrap();
+        let msg: Array<U8, 16> = verifier.alloc().unwrap();
+        let output: Array<U8, 16> = verifier.alloc_output().unwrap();
+
+        verifier.call_into(aes_call(key, msg), output).unwrap();
+        let err = verifier.call_into(aes_call(key, msg), output).unwrap_err();
+
+        assert!(err.to_string().contains("already has a producer"));
+    }
+
+    #[test]
+    fn test_call_into_queues_output() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut verifier = new_verifier(Delta::random(&mut rng));
+
+        let key: Array<U8, 16> = verifier.alloc().unwrap();
+        let msg: Array<U8, 16> = verifier.alloc().unwrap();
+        let output: Array<U8, 16> = verifier.alloc_output().unwrap();
+
+        verifier.call_into(aes_call(key, msg), output).unwrap();
+        assert!(!verifier.wants_execute());
+
+        verifier.mark_public(key).unwrap();
+        verifier.mark_public(msg).unwrap();
+        verifier.assign(key, [0u8; 16]).unwrap();
+        verifier.assign(msg, [42u8; 16]).unwrap();
+        verifier.commit(key).unwrap();
+        verifier.commit(msg).unwrap();
+
+        assert!(verifier.wants_execute());
+    }
+
+    #[tokio::test]
+    async fn test_preprocess_is_noop() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut verifier = new_verifier(Delta::random(&mut rng));
+        let (mut ctx, _) = test_st_context(1);
+
+        assert!(!verifier.wants_preprocess());
+        verifier.preprocess(&mut ctx).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_execute_with_uncommitted_inputs_is_ok() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut verifier = new_verifier(Delta::random(&mut rng));
+        let (mut ctx, _) = test_st_context(1);
+
+        let key: Array<U8, 16> = verifier.alloc().unwrap();
+        let msg: Array<U8, 16> = verifier.alloc().unwrap();
+        let _output: Array<U8, 16> = verifier.call(aes_call(key, msg)).unwrap();
+
+        assert!(!verifier.wants_execute());
+        verifier.execute(&mut ctx).await.unwrap();
+        assert!(!verifier.wants_execute());
+    }
+
+    #[test]
+    fn test_delta_matches_construction() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let delta = Delta::random(&mut rng);
+        let verifier = new_verifier(delta);
+
+        assert_eq!(verifier.delta(), &delta);
+    }
+
+    #[test]
+    fn test_get_keys_before_commit_errors() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut verifier = new_verifier(Delta::random(&mut rng));
+
+        let input: Array<U8, 16> = verifier.alloc().unwrap();
+
+        assert!(verifier.get_keys(input).is_err());
     }
 }

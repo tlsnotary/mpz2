@@ -106,6 +106,10 @@ impl View {
         range.end <= self.len
     }
 
+    pub(crate) fn is_output(&self, range: Range) -> bool {
+        range.is_subset(&self.output.all)
+    }
+
     fn alloc(&mut self, size: usize) -> Range {
         let range = self.len..self.len + size;
         self.len += size;
@@ -352,6 +356,21 @@ mod tests {
     #[rstest]
     #[case::prover(Role::Prover)]
     #[case::verifier(Role::Verifier)]
+    fn test_is_output(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_input(10);
+        view.alloc_output(5);
+
+        assert!(view.is_output(10..15));
+        assert!(!view.is_output(0..10));
+        // A range spanning an input and an output is not an output.
+        assert!(!view.is_output(5..15));
+    }
+
+    #[rstest]
+    #[case::prover(Role::Prover)]
+    #[case::verifier(Role::Verifier)]
     fn test_assign_blind(#[case] role: Role) {
         let mut view = new(role);
 
@@ -452,5 +471,204 @@ mod tests {
         view.set_output(0..10).unwrap();
 
         assert!(view.wants_flush());
+    }
+
+    #[rstest]
+    #[case::prover(Role::Prover)]
+    #[case::verifier(Role::Verifier)]
+    fn test_mark_visibility_twice(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_input(10);
+        view.mark_private(0..10).unwrap();
+        let err = view.mark_blind(0..10).unwrap_err().0;
+
+        assert!(matches!(err, ErrorRepr::VisibilityAlreadySet { .. }));
+    }
+
+    #[rstest]
+    #[case::prover(Role::Prover)]
+    #[case::verifier(Role::Verifier)]
+    fn test_mark_visibility_output(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_output(10);
+        let err = view.mark_public(0..10).unwrap_err().0;
+
+        assert!(matches!(err, ErrorRepr::VisibilityOutput { .. }));
+    }
+
+    #[rstest]
+    #[case::prover(Role::Prover)]
+    #[case::verifier(Role::Verifier)]
+    fn test_commit_unassigned(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_input(10);
+        view.mark_public(0..10).unwrap();
+        let err = view.commit(0..10).unwrap_err().0;
+
+        assert!(matches!(err, ErrorRepr::NotAssigned { .. }));
+    }
+
+    #[rstest]
+    #[case::prover(Role::Prover)]
+    #[case::verifier(Role::Verifier)]
+    fn test_commit_twice(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_input(10);
+        view.mark_public(0..10).unwrap();
+        view.assign(0..10).unwrap();
+        view.commit(0..10).unwrap();
+        // Public inputs are committed immediately.
+        assert!(view.is_committed(0..10));
+
+        let err = view.commit(0..10).unwrap_err().0;
+
+        assert!(matches!(err, ErrorRepr::AlreadyCommitted { .. }));
+    }
+
+    #[rstest]
+    #[case::prover(Role::Prover)]
+    #[case::verifier(Role::Verifier)]
+    fn test_commit_partition(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_input(20);
+        view.mark_public(0..10).unwrap();
+        match role {
+            Role::Prover => view.mark_private(10..20).unwrap(),
+            Role::Verifier => view.mark_blind(10..20).unwrap(),
+        }
+        view.assign(0..10).unwrap();
+        if matches!(role, Role::Prover) {
+            view.assign(10..20).unwrap();
+        }
+        view.commit(0..20).unwrap();
+
+        // Public inputs are complete immediately, while the other party's
+        // inputs are staged for the prover to commit.
+        assert!(view.is_committed(0..10));
+        assert!(!view.is_committed(10..20));
+        assert_eq!(view.flush().commit.iter().collect::<Vec<_>>(), vec![10..20]);
+    }
+
+    #[rstest]
+    #[case::prover(Role::Prover)]
+    #[case::verifier(Role::Verifier)]
+    fn test_set_output_requires_output(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_input(10);
+        let err = view.set_output(0..10).unwrap_err().0;
+
+        assert!(matches!(err, ErrorRepr::NotOutput { .. }));
+    }
+
+    #[rstest]
+    #[case::prover(Role::Prover)]
+    #[case::verifier(Role::Verifier)]
+    fn test_set_output_completes_output(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_output(10);
+        assert!(!view.is_committed(0..10));
+
+        view.set_output(0..10).unwrap();
+
+        assert!(view.is_committed(0..10));
+        // The output was not marked for decoding, so there is nothing to prove.
+        assert!(!view.wants_flush());
+    }
+
+    #[rstest]
+    #[case::prover(Role::Prover)]
+    #[case::verifier(Role::Verifier)]
+    fn test_decode_output_after_complete(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_output(10);
+        view.set_output(0..10).unwrap();
+        assert!(!view.wants_flush());
+
+        // A decoded output which is already complete can be proven right away.
+        view.decode(0..10).unwrap();
+
+        assert_eq!(view.flush().prove.iter().collect::<Vec<_>>(), vec![0..10]);
+    }
+
+    #[test]
+    fn test_decode_prover_private_input() {
+        let mut view = new(Role::Prover);
+
+        view.alloc_input(10);
+        view.mark_private(0..10).unwrap();
+        view.assign(0..10).unwrap();
+        view.commit(0..10).unwrap();
+        // The input is not complete until its commit is flushed, so decoding
+        // it now stages nothing.
+        view.decode(0..10).unwrap();
+        assert!(view.flush().prove.is_empty());
+
+        let flush = view.flush().clone();
+        view.complete_flush(flush);
+
+        assert!(view.is_committed(0..10));
+        assert_eq!(view.flush().prove.iter().collect::<Vec<_>>(), vec![0..10]);
+    }
+
+    #[test]
+    fn test_decode_verifier_blind_input() {
+        let mut view = new(Role::Verifier);
+
+        view.alloc_input(10);
+        view.mark_blind(0..10).unwrap();
+        view.commit(0..10).unwrap();
+        view.decode(0..10).unwrap();
+        assert!(view.flush().prove.is_empty());
+
+        let flush = view.flush().clone();
+        view.complete_flush(flush);
+
+        assert!(view.is_committed(0..10));
+        assert_eq!(view.flush().prove.iter().collect::<Vec<_>>(), vec![0..10]);
+    }
+
+    #[test]
+    fn test_decode_prover_private_input_after_commit() {
+        let mut view = new(Role::Prover);
+
+        view.alloc_input(10);
+        view.mark_private(0..10).unwrap();
+        view.assign(0..10).unwrap();
+        view.commit(0..10).unwrap();
+
+        let flush = view.flush().clone();
+        view.complete_flush(flush);
+
+        view.decode(0..10).unwrap();
+
+        assert_eq!(view.flush().prove.iter().collect::<Vec<_>>(), vec![0..10]);
+    }
+
+    #[rstest]
+    #[case::prover(Role::Prover)]
+    #[case::verifier(Role::Verifier)]
+    fn test_decode_ignores_complete(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_output(10);
+        view.set_output(0..10).unwrap();
+        view.decode(0..10).unwrap();
+
+        let flush = view.flush().clone();
+        view.complete_flush(flush);
+        assert!(!view.wants_flush());
+
+        // Decoding an already decoded range is a no-op.
+        view.decode(0..10).unwrap();
+
+        assert!(!view.wants_flush());
     }
 }

@@ -43,6 +43,11 @@ impl ProverStore {
         self.mac_store.is_set(slice)
     }
 
+    /// Returns whether the slice is an allocated output.
+    pub fn is_output(&self, slice: Slice) -> bool {
+        self.view.is_output(slice.to_range())
+    }
+
     /// Returns `true` if the store wants MACs.
     pub fn wants_macs(&self) -> bool {
         !self.view.flush().commit.is_empty()
