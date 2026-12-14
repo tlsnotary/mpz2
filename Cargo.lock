@@ -936,6 +936,7 @@ dependencies = [
 name = "mpz-fields"
 version = "0.1.0-beta.1"
 dependencies = [
+ "bincode",
  "cpufeatures",
  "criterion",
  "crypto-bigint",
@@ -943,6 +944,7 @@ dependencies = [
  "hybrid-array",
  "itybity",
  "mpz-core",
+ "num-bigint",
  "opaque-debug",
  "rand",
  "rayon",
@@ -1280,6 +1282,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
  "windows-sys",
+]
+
+[[package]]
+name = "num-bigint"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-integer"
+version = "0.1.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]

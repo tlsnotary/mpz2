@@ -8,6 +8,8 @@ pub mod gf2;
 pub mod gf2_128;
 pub mod gf2_64;
 pub mod p256;
+pub mod p384;
+pub mod p521;
 
 #[cfg(not(any(
     all(target_arch = "x86_64", target_feature = "pclmulqdq"),
@@ -309,6 +311,7 @@ pub fn compute_product_repeated<T: Field>(powers: &mut Vec<T>, factor: T, count:
 #[cfg(test)]
 mod tests {
     use super::{Field, compute_product_repeated};
+    use hybrid_array::Array;
     use itybity::{GetBit, Lsb0, Msb0};
     use mpz_core::{Block, prg::Prg};
     use rand::SeedableRng;
@@ -502,5 +505,325 @@ mod tests {
 
         assert_eq!(b, T::two_pow(T::BIT_SIZE as u32 - 1));
         assert!(GetBit::<Msb0>::get_bit(&b, 0));
+    }
+
+    pub(crate) fn test_field_edges<T: Field>() {
+        let zero = T::zero();
+        let one = T::one();
+        let two = one + one;
+        let neg_one = -one;
+
+        assert_eq!(-zero, zero);
+        assert_eq!(zero + zero, zero);
+        let zero_copy = zero;
+        assert_eq!(zero - zero_copy, zero);
+        assert_eq!(zero - one, neg_one);
+        assert_eq!(one + neg_one, zero);
+        assert_eq!(neg_one + one, zero);
+        assert_eq!(neg_one * neg_one, one);
+        assert_eq!(neg_one.inverse(), Some(neg_one));
+        assert_eq!(zero.inverse(), None);
+        assert_eq!(one.inverse(), Some(one));
+        assert_eq!(two.inverse().unwrap() * two, one);
+        assert_eq!(two + neg_one, one);
+        #[allow(clippy::eq_op)]
+        {
+            assert_eq!(two - two, zero);
+        }
+
+        // Check powers of two across and just past the field's bit width.
+        let mut pow = one;
+        for k in 0..=T::BIT_SIZE {
+            assert_eq!(T::two_pow(k as u32), pow, "two_pow({k})");
+            if k < T::BIT_SIZE {
+                pow = pow + pow;
+            }
+        }
+        assert_eq!(T::two_pow(T::BIT_SIZE as u32 + 1), pow + pow);
+    }
+
+    pub(crate) fn test_field_bit_roundtrip<T: Field>() {
+        // Every single-bit position must map correctly in both bit orders.
+        for i in 0..T::BIT_SIZE {
+            let mut lsb_bits = vec![false; T::BIT_SIZE];
+            lsb_bits[i] = true;
+            let via_lsb = T::from_lsb0_iter(lsb_bits);
+            let expected = T::two_pow(i as u32);
+            assert_eq!(via_lsb, expected, "lsb0 bit {i}");
+            assert!(GetBit::<Lsb0>::get_bit(&via_lsb, i));
+
+            let msb_index = T::BIT_SIZE - 1 - i;
+            let mut msb_bits = vec![false; T::BIT_SIZE];
+            msb_bits[msb_index] = true;
+            let via_msb = T::from_msb0_iter(msb_bits);
+            assert_eq!(via_msb, expected, "msb0 bit {msb_index}");
+            assert!(GetBit::<Msb0>::get_bit(&via_msb, msb_index));
+        }
+
+        // Random values must round-trip through both bit orders, and both
+        // bit orders must agree on every bit.
+        let mut rng = Prg::from_seed(Block::ZERO);
+        for _ in 0..64 {
+            let x = T::rand(&mut rng);
+            let lsb: Vec<bool> = (0..T::BIT_SIZE)
+                .map(|i| GetBit::<Lsb0>::get_bit(&x, i))
+                .collect();
+            let msb: Vec<bool> = (0..T::BIT_SIZE)
+                .map(|i| GetBit::<Msb0>::get_bit(&x, i))
+                .collect();
+
+            for i in 0..T::BIT_SIZE {
+                assert_eq!(lsb[i], msb[T::BIT_SIZE - 1 - i]);
+            }
+            assert_eq!(T::from_lsb0_iter(lsb), x);
+            assert_eq!(T::from_msb0_iter(msb), x);
+        }
+
+        // All-ones bit patterns in the two orders represent the same value.
+        let all_ones_lsb = T::from_lsb0_iter(vec![true; T::BIT_SIZE]);
+        let all_ones_msb = T::from_msb0_iter(vec![true; T::BIT_SIZE]);
+        assert_eq!(all_ones_lsb, all_ones_msb);
+    }
+
+    pub(crate) fn test_field_encoding_roundtrip<T: Field>() {
+        let zero = T::zero();
+        let one = T::one();
+
+        assert_eq!(zero.to_le_bytes(), vec![0u8; T::BYTE_SIZE]);
+        assert_eq!(zero.to_be_bytes(), vec![0u8; T::BYTE_SIZE]);
+
+        let mut one_le = vec![0u8; T::BYTE_SIZE];
+        one_le[0] = 1;
+        let mut one_be = vec![0u8; T::BYTE_SIZE];
+        one_be[T::BYTE_SIZE - 1] = 1;
+        assert_eq!(one.to_le_bytes(), one_le);
+        assert_eq!(one.to_be_bytes(), one_be);
+
+        let mut rng = Prg::from_seed(Block::ZERO);
+        for _ in 0..128 {
+            let x = T::rand(&mut rng);
+            let le = x.to_le_bytes();
+            let be = x.to_be_bytes();
+            assert_eq!(le.len(), T::BYTE_SIZE);
+            assert_eq!(be.len(), T::BYTE_SIZE);
+
+            let mut be_reversed = be;
+            be_reversed.reverse();
+            assert_eq!(le, be_reversed);
+
+            let le_array = Array::<u8, T::ByteSize>::try_from(le.as_slice()).unwrap();
+            assert_eq!(T::try_from(le_array).unwrap(), x);
+        }
+    }
+
+    pub(crate) fn test_field_ord_matches_canonical<T: Field>() {
+        let zero = T::zero();
+        let one = T::one();
+        let two = one + one;
+        let neg_one = zero - one;
+
+        assert_eq!(zero.cmp(&one), std::cmp::Ordering::Less);
+        assert_eq!(one.cmp(&zero), std::cmp::Ordering::Greater);
+        assert_eq!(one.cmp(&neg_one), std::cmp::Ordering::Less);
+
+        let mut rng = Prg::from_seed(Block::ZERO);
+        let mut values = vec![zero, one, two, neg_one];
+        for _ in 0..128 {
+            values.push(T::rand(&mut rng));
+        }
+
+        let mut keyed: Vec<(Vec<u8>, T)> = values.iter().map(|&x| (x.to_be_bytes(), x)).collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        let expected: Vec<T> = keyed.into_iter().map(|(_, x)| x).collect();
+
+        let mut actual = values;
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+
+    pub(crate) fn test_field_serde_roundtrip<T>()
+    where
+        T: Field + serde::Serialize + for<'de> serde::Deserialize<'de>,
+    {
+        let mut rng = Prg::from_seed(Block::ZERO);
+        let mut values = vec![T::zero(), T::one(), T::zero() - T::one()];
+        for _ in 0..64 {
+            values.push(T::rand(&mut rng));
+        }
+
+        for x in values {
+            let encoded = bincode::serialize(&x).unwrap();
+            let decoded: T = bincode::deserialize(&encoded).unwrap();
+            assert_eq!(decoded, x);
+        }
+    }
+
+    fn increment_le(bytes: &mut [u8]) {
+        for byte in bytes {
+            let (next, overflow) = byte.overflowing_add(1);
+            *byte = next;
+            if !overflow {
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn test_field_canonical_bytes<T: Field>(modulus_le: &[u8]) {
+        assert_eq!(modulus_le.len(), T::BYTE_SIZE);
+        let to_array = |bytes: &[u8]| -> Array<u8, T::ByteSize> {
+            Array::try_from(bytes).expect("byte length matches field size")
+        };
+
+        let zero_bytes = vec![0u8; T::BYTE_SIZE];
+        assert_eq!(T::try_from(to_array(&zero_bytes)).unwrap(), T::zero());
+
+        let mut one_bytes = vec![0u8; T::BYTE_SIZE];
+        one_bytes[0] = 1;
+        assert_eq!(T::try_from(to_array(&one_bytes)).unwrap(), T::one());
+
+        assert_eq!(modulus_le[0] & 1, 1, "modulus must be odd");
+        let mut p_minus_one = modulus_le.to_vec();
+        p_minus_one[0] -= 1;
+        let max = T::try_from(to_array(&p_minus_one)).expect("p - 1 must be canonical");
+        assert_eq!(max.to_le_bytes(), p_minus_one);
+        let mut max_be = p_minus_one.clone();
+        max_be.reverse();
+        assert_eq!(max.to_be_bytes(), max_be);
+
+        assert!(
+            T::try_from(to_array(modulus_le)).is_err(),
+            "p must be rejected as non-canonical"
+        );
+
+        let mut p_plus_one = modulus_le.to_vec();
+        increment_le(&mut p_plus_one);
+        assert!(
+            T::try_from(to_array(&p_plus_one)).is_err(),
+            "p + 1 must be rejected as non-canonical"
+        );
+
+        let all_ff = vec![0xffu8; T::BYTE_SIZE];
+        assert!(
+            T::try_from(to_array(&all_ff)).is_err(),
+            "all-ones encoding must be rejected"
+        );
+    }
+
+    pub(crate) fn test_field_reference_arithmetic<T: Field>(modulus_le: &[u8]) {
+        use num_bigint::BigUint;
+
+        let modulus = BigUint::from_bytes_le(modulus_le);
+        let zero_big = BigUint::from(0u32);
+        let one_big = BigUint::from(1u32);
+        let inverse_exponent = &modulus - &BigUint::from(2u32);
+
+        let to_big = |x: T| BigUint::from_bytes_le(&x.to_le_bytes());
+
+        let mut rng = Prg::from_seed(Block::ZERO);
+        let mut values = vec![
+            T::zero(),
+            T::one(),
+            T::one() + T::one(),
+            T::zero() - T::one(),
+        ];
+        for _ in 0..32 {
+            values.push(T::rand(&mut rng));
+        }
+
+        for &x in &values {
+            let x_big = to_big(x);
+
+            // Byte encodings must match canonical big-integer encoding.
+            let mut expected_le = x_big.to_bytes_le();
+            expected_le.resize(T::BYTE_SIZE, 0);
+            assert_eq!(x.to_le_bytes(), expected_le);
+            let mut expected_be = expected_le;
+            expected_be.reverse();
+            assert_eq!(x.to_be_bytes(), expected_be);
+
+            // Square and negate against arbitrary-precision arithmetic.
+            assert_eq!(to_big(x.square()), (&x_big * &x_big) % &modulus);
+            let expected_neg = (&modulus - &x_big) % &modulus;
+            assert_eq!(to_big(-x), expected_neg);
+
+            // Inverse via Fermat's little theorem (the modulus is prime).
+            let actual_inv = x.inverse().map(&to_big);
+            let expected_inv = if x_big == zero_big {
+                None
+            } else {
+                Some(x_big.modpow(&inverse_exponent, &modulus))
+            };
+            assert_eq!(actual_inv, expected_inv);
+
+            // Every bit extraction must match the canonical big integer.
+            for i in 0..T::BIT_SIZE {
+                assert_eq!(
+                    GetBit::<Lsb0>::get_bit(&x, i),
+                    x_big.bit(i as u64),
+                    "lsb0 bit {i}"
+                );
+                assert_eq!(
+                    GetBit::<Msb0>::get_bit(&x, i),
+                    x_big.bit((T::BIT_SIZE - 1 - i) as u64),
+                    "msb0 bit {i}"
+                );
+            }
+        }
+
+        // Binary operations across all boundary and random pairs.
+        for (i, &a) in values.iter().enumerate() {
+            let a_big = to_big(a);
+            for &b in values.iter().skip(i) {
+                let b_big = to_big(b);
+
+                assert_eq!(
+                    to_big(a + b),
+                    (&a_big + &b_big) % &modulus,
+                    "add {i} {a:?} {b:?}"
+                );
+                assert_eq!(
+                    to_big(a - b),
+                    (&a_big + &modulus - &b_big) % &modulus,
+                    "sub {i} {a:?} {b:?}"
+                );
+                assert_eq!(
+                    to_big(a * b),
+                    (&a_big * &b_big) % &modulus,
+                    "mul {i} {a:?} {b:?}"
+                );
+            }
+        }
+
+        // Check powers of two against the reference, including around the
+        // field's bit width.
+        let mut exponents = vec![
+            0u32,
+            1,
+            7,
+            8,
+            31,
+            32,
+            63,
+            64,
+            127,
+            128,
+            191,
+            255,
+            T::BIT_SIZE as u32 - 1,
+            T::BIT_SIZE as u32,
+        ];
+        exponents.sort_unstable();
+        exponents.dedup();
+        for exponent in exponents {
+            let expected = (BigUint::from(1u32) << exponent as usize) % &modulus;
+            assert_eq!(
+                to_big(T::two_pow(exponent)),
+                expected,
+                "two_pow({exponent})"
+            );
+        }
+
+        // Keep `one_big` exercised as the reference multiplicative identity.
+        assert_eq!(to_big(T::one()), one_big);
     }
 }

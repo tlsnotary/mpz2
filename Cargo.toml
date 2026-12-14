@@ -104,6 +104,7 @@ serio = { version = "0.2" }
 rstest = "0.26"
 pretty_assertions = "1"
 criterion = { version = "0.8", default-features = false }
+num-bigint = "0.4"
 
 # config
 cfg-if = "1"
