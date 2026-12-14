@@ -99,7 +99,12 @@ pub struct SharedRCOTSender<T, U> {
     id: usize,
     transfer_id: TransferId,
     inner: Arc<Mutex<T>>,
-    barrier: AdaptiveBarrier,
+    /// Barrier used to coordinate the collective flush.
+    ///
+    /// `None` once this instance has detached (single-flush handles do so
+    /// after their single flush); such an instance no longer takes part in
+    /// rounds.
+    barrier: Option<AdaptiveBarrier>,
     state: Arc<StdMutex<State<U>>>,
     delta: U,
     keys: Vec<U>,
@@ -124,12 +129,53 @@ where
             id,
             transfer_id: TransferId::default(),
             inner: inner.clone(),
-            barrier: barrier.clone(),
+            barrier: Some(barrier),
             state: Arc::new(StdMutex::new(state)),
             delta,
             keys: Vec::new(),
             queue: VecDeque::new(),
         }
+    }
+
+    /// Clones this shared RCOT sender into a handle with a fixed allocation
+    /// budget that participates in exactly one collective flush.
+    ///
+    /// `budget` is the total number of RCOTs the handle may ever allocate. The
+    /// whole budget is registered as outstanding demand immediately, so the
+    /// next collective flush produces all of it. After that flush the handle
+    /// detaches and no longer participates in barrier rounds; it may then
+    /// consume its RCOTs in any number of calls. Later `alloc` calls only spend
+    /// the budget and never trigger another flush.
+    ///
+    /// Allocations beyond `budget` are rejected by [`RCOTSender::alloc`].
+    pub fn clone_single_flush(&self, budget: usize) -> SingleFlushRCOTSender<T, U> {
+        let mut inner = self.clone();
+        inner
+            .alloc(budget)
+            .expect("allocating the full single-flush budget cannot fail");
+
+        let detached = budget == 0;
+        if detached {
+            inner.detach();
+        }
+
+        SingleFlushRCOTSender {
+            inner,
+            budget,
+            allocated: 0,
+            detached,
+        }
+    }
+}
+
+impl<T, U> SharedRCOTSender<T, U> {
+    /// Detaches this instance from the barrier, removing it from all future
+    /// flush rounds.
+    fn detach(&mut self) {
+        self.state.lock().unwrap().buffers.remove(&self.id);
+
+        // Dropping the barrier handle decrements the number of live instances.
+        drop(self.barrier.take());
     }
 }
 
@@ -241,7 +287,12 @@ where
             return Ok(());
         }
 
-        let barrier_result = self.barrier.wait().await;
+        let barrier_result = match self.barrier.as_mut() {
+            Some(barrier) => barrier.wait().await,
+            // A detached instance (single-flush handle which already flushed)
+            // has no outstanding work and must not join future rounds.
+            None => return Ok(()),
+        };
         if barrier_result.is_leader() {
             let mut inner = self.inner.lock().await;
 
@@ -329,6 +380,139 @@ where
     }
 }
 
+/// A [`SharedRCOTSender`] clone which takes part in exactly one flush and then
+/// detaches from the shared barrier.
+///
+/// Its total allocation budget is fixed by
+/// [`SharedRCOTSender::clone_single_flush`] and is produced by the first flush
+/// that occurs. After that flush the clone is removed from the barrier and can
+/// keep consuming its budget without participating in (or blocking) any
+/// further flush.
+///
+/// The type deliberately does not implement [`Clone`]: the single-flush handle
+/// is created by [`SharedRCOTSender::clone_single_flush`] and cannot itself be
+/// cloned.
+#[derive(Debug)]
+pub struct SingleFlushRCOTSender<T, U> {
+    inner: SharedRCOTSender<T, U>,
+    budget: usize,
+    allocated: usize,
+    detached: bool,
+}
+
+impl<T, U> SingleFlushRCOTSender<T, U>
+where
+    T: RCOTSender<U>,
+    U: Copy + Send,
+{
+    /// Returns the total number of RCOTs this handle may ever allocate.
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    /// Returns the number of RCOTs allocated through [`RCOTSender::alloc`].
+    pub fn allocated(&self) -> usize {
+        self.allocated
+    }
+
+    /// Returns the number of RCOTs which may still be allocated.
+    pub fn remaining(&self) -> usize {
+        self.budget.saturating_sub(self.allocated)
+    }
+
+    /// Returns `true` if this handle has taken part in its single flush and
+    /// detached from the barrier.
+    pub fn is_detached(&self) -> bool {
+        self.detached
+    }
+}
+
+impl<T, U> RCOTSender<U> for SingleFlushRCOTSender<T, U>
+where
+    T: RCOTSender<U>,
+    U: Copy + Send,
+{
+    type Error = SharedRCOTSenderError;
+    type Future = MaybeDone<RCOTSenderOutput<U>>;
+
+    fn alloc(&mut self, count: usize) -> Result<(), Self::Error> {
+        if count == 0 {
+            return Ok(());
+        }
+
+        let allocated = self.allocated.saturating_add(count);
+        if allocated > self.budget {
+            return Err(ErrorRepr::BudgetExceeded {
+                budget: self.budget,
+                allocated: self.allocated,
+                requested: count,
+            }
+            .into());
+        }
+
+        // The whole budget was registered as demand when the handle was
+        // created, so `alloc` only validates the allocation. This holds after
+        // detaching too: the RCOTs are already available, so the call is not
+        // ignored, it just has nothing left to schedule.
+        self.allocated = allocated;
+        Ok(())
+    }
+
+    fn available(&self) -> usize {
+        self.inner.available()
+    }
+
+    fn delta(&self) -> U {
+        self.inner.delta()
+    }
+
+    fn try_send_rcot(&mut self, count: usize) -> Result<RCOTSenderOutput<U>, Self::Error> {
+        self.inner.try_send_rcot(count)
+    }
+
+    fn queue_send_rcot(&mut self, count: usize) -> Result<Self::Future, Self::Error> {
+        self.inner.queue_send_rcot(count)
+    }
+}
+
+#[async_trait]
+impl<T, U> Flush for SingleFlushRCOTSender<T, U>
+where
+    T: RCOTSender<U> + Flush + Send,
+    U: Copy + Send,
+{
+    type Error = SharedRCOTSenderError;
+
+    fn wants_flush(&self) -> bool {
+        !self.detached && self.inner.wants_flush()
+    }
+
+    async fn flush(&mut self, ctx: &mut Context) -> Result<(), Self::Error> {
+        if self.detached {
+            return Ok(());
+        }
+
+        self.inner.flush(ctx).await?;
+
+        // The single collective flush has completed and this handle has picked
+        // up its keys; detach so later rounds do not wait for it.
+        self.inner.detach();
+        self.detached = true;
+
+        Ok(())
+    }
+}
+
+impl<T, U> Drop for SingleFlushRCOTSender<T, U> {
+    fn drop(&mut self) {
+        // If the handle is dropped before its single flush, clean up its
+        // registered demand so other instances do not keep flushing for it.
+        if !self.detached {
+            self.inner.detach();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,4 +578,13 @@ enum ErrorRepr {
     Sender(Box<dyn std::error::Error + Send + Sync + 'static>),
     #[error("insufficient RCOTs setup: expected {expected}, actual {actual}")]
     InsufficientSetup { expected: usize, actual: usize },
+    #[error(
+        "single-flush RCOT allocation exceeds budget: \
+         budget {budget}, allocated {allocated}, requested {requested}"
+    )]
+    BudgetExceeded {
+        budget: usize,
+        allocated: usize,
+        requested: usize,
+    },
 }

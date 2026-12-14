@@ -48,6 +48,7 @@ criterion = { workspace = true, features = ["async_tokio"] }
 tokio = { workspace = true, features = [
     "macros",
     "rt",
+    "time",
 ] }
 
 [[bench]]
