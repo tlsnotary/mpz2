@@ -48,6 +48,11 @@ impl VerifierStore {
         self.key_store.delta()
     }
 
+    /// Returns whether the slice is an allocated output.
+    pub fn is_output(&self, slice: Slice) -> bool {
+        self.view.is_output(slice.to_range())
+    }
+
     /// Returns `true` if the store wants keys.
     pub fn wants_keys(&self) -> bool {
         !self.view.flush().commit.is_empty()

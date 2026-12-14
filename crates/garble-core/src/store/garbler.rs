@@ -80,6 +80,33 @@ impl<COT> GarblerStore<COT> {
         self.view.is_committed(slice.to_range())
     }
 
+    /// Returns whether the slice is an output.
+    pub fn is_output(&self, slice: Slice) -> bool {
+        self.view.is_output(slice.to_range())
+    }
+
+    /// Samples fresh wire keys.
+    pub fn sample_keys(&mut self, len: usize) -> Vec<Key> {
+        (0..len)
+            .map(|_| Key::from(self.prg.random::<Block>()))
+            .collect::<Vec<_>>()
+    }
+
+    /// Sets the keys for output data without marking the output as
+    /// preprocessed.
+    pub fn set_output_keys(&mut self, slice: Slice, keys: &[Key]) -> Result<()> {
+        self.key_store.try_set(slice, keys)?;
+
+        Ok(())
+    }
+
+    /// Marks an output as preprocessed.
+    pub fn mark_output_preprocessed(&mut self, slice: Slice) -> Result<()> {
+        self.view
+            .set_preprocessed(slice.to_range())
+            .map_err(Error::from)
+    }
+
     /// Returns keys if they are set.
     ///
     /// # Security
@@ -98,10 +125,8 @@ impl<COT> GarblerStore<COT> {
 
     /// Sets the keys for output data.
     pub fn set_output(&mut self, slice: Slice, keys: &[Key]) -> Result<()> {
-        self.key_store.try_set(slice, keys)?;
-        self.view.set_preprocessed(slice.to_range())?;
-
-        Ok(())
+        self.set_output_keys(slice, keys)?;
+        self.mark_output_preprocessed(slice)
     }
 
     /// Marks an output as executed.
@@ -245,7 +270,7 @@ impl<COT> Memory<Binary> for GarblerStore<COT> {
     }
 
     fn alloc_raw(&mut self, size: usize) -> Result<Slice> {
-        let keys = (0..size).map(|_| self.prg.random()).collect::<Vec<_>>();
+        let keys = self.sample_keys(size);
         self.view.alloc_input(size);
         self.key_store.alloc_with(&keys);
         let slice = self.data_store.alloc(size);

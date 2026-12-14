@@ -196,3 +196,53 @@ impl From<ContextError> for EvaluatorStoreError {
         EvaluatorStoreError(ErrorRepr::Context(value))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use mpz_common::{Flush, context::test_st_context};
+    use mpz_garble_core::Delta;
+    use rand::{SeedableRng, rngs::StdRng};
+    use serio::codec::{Bincode, Serializer};
+
+    use super::*;
+    use crate::store::GarblerStore;
+
+    #[tokio::test]
+    async fn flush_size_estimate_covers_message() {
+        let delta = Delta::random(&mut StdRng::seed_from_u64(0));
+        let (cot_gb, cot_ev) = mpz_ot::ideal::cot::ideal_cot(delta.into_inner());
+        let mut gb = GarblerStore::new([0u8; 16], delta, cot_gb);
+        let mut store = EvaluatorStore::new(cot_ev);
+        let (mut ctx_gb, mut ctx_ev) = test_st_context(8);
+
+        // A private input of the evaluator: the evaluator decodes it later,
+        // which makes it prove MACs without sending any decode info.
+        let gb_input = gb.alloc_raw(128 * 1024).unwrap();
+        let input = store.alloc_raw(128 * 1024).unwrap();
+        gb.mark_blind_raw(gb_input).unwrap();
+        store.mark_private_raw(input).unwrap();
+        store
+            .assign_raw(input, BitVec::repeat(false, input.len()))
+            .unwrap();
+        gb.commit_raw(gb_input).unwrap();
+        store.commit_raw(input).unwrap();
+
+        // Exchange the MACs for the input.
+        let (gb_res, ev_res) = futures::join!(gb.flush(&mut ctx_gb), store.flush(&mut ctx_ev));
+        gb_res.unwrap();
+        ev_res.unwrap();
+
+        drop(store.decode_raw(input).unwrap());
+
+        assert!(store.core.wants_flush());
+
+        let flush = store.core.send_flush().unwrap();
+        let estimate = store.core.flush_view().evaluator_flush_size();
+        let actual = Bincode.serialize(&flush).unwrap().len();
+
+        assert!(
+            estimate >= actual,
+            "estimate={estimate} does not cover message size={actual}"
+        );
+    }
+}

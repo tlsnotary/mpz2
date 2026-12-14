@@ -166,6 +166,10 @@ impl View {
         self.output.all |= &range;
     }
 
+    pub(crate) fn is_output(&self, range: Range) -> bool {
+        range.is_subset(&self.output.all)
+    }
+
     fn mark_public(&mut self, range: Range) -> Result<()> {
         if self.vis.is_set_any(range.clone()) {
             return Err(ErrorRepr::VisibilityAlreadySet { range }.into());
@@ -515,5 +519,241 @@ mod tests {
         view.commit(0..10).unwrap();
 
         assert!(view.wants_flush());
+    }
+
+    #[rstest]
+    #[case::garbler(Role::Garbler)]
+    #[case::evaluator(Role::Evaluator)]
+    fn test_alloc_ranges(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_input(10);
+        view.alloc_output(5);
+
+        assert!(view.is_alloc(0..15));
+        assert!(!view.is_alloc(0..16));
+        assert!(view.is_output(10..15));
+        assert!(!view.is_output(0..10));
+        // A range spanning an input and an output is not an output.
+        assert!(!view.is_output(5..15));
+        assert!(!view.is_committed(0..10));
+        assert!(!view.is_committed(10..15));
+    }
+
+    #[rstest]
+    #[case::garbler(Role::Garbler)]
+    #[case::evaluator(Role::Evaluator)]
+    fn test_mark_visibility_twice(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_input(10);
+        view.mark_private(0..10).unwrap();
+        let err = view.mark_blind(0..10).unwrap_err().0;
+
+        assert!(matches!(err, ErrorRepr::VisibilityAlreadySet { .. }));
+    }
+
+    #[rstest]
+    #[case::garbler(Role::Garbler)]
+    #[case::evaluator(Role::Evaluator)]
+    fn test_mark_visibility_output(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_output(10);
+        let err = view.mark_public(0..10).unwrap_err().0;
+
+        assert!(matches!(err, ErrorRepr::VisibilityOutput { .. }));
+    }
+
+    #[rstest]
+    #[case::garbler(Role::Garbler)]
+    #[case::evaluator(Role::Evaluator)]
+    fn test_commit_unassigned(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_input(10);
+        view.mark_public(0..10).unwrap();
+        let err = view.commit(0..10).unwrap_err().0;
+
+        assert!(matches!(err, ErrorRepr::NotAssigned { .. }));
+    }
+
+    #[rstest]
+    #[case::garbler(Role::Garbler)]
+    #[case::evaluator(Role::Evaluator)]
+    fn test_commit_twice(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_input(10);
+        view.mark_public(0..10).unwrap();
+        view.assign(0..10).unwrap();
+        view.commit(0..10).unwrap();
+        // Inputs only become committed once the flush completes.
+        view.complete_flush();
+        assert!(view.is_committed(0..10));
+
+        let err = view.commit(0..10).unwrap_err().0;
+
+        assert!(matches!(err, ErrorRepr::AlreadyCommitted { .. }));
+    }
+
+    #[rstest]
+    #[case::garbler(Role::Garbler)]
+    #[case::evaluator(Role::Evaluator)]
+    fn test_set_output_requires_output(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_input(10);
+        assert!(matches!(
+            view.set_preprocessed(0..10).unwrap_err().0,
+            ErrorRepr::NotOutput { .. }
+        ));
+        assert!(matches!(
+            view.set_output(0..10).unwrap_err().0,
+            ErrorRepr::NotOutput { .. }
+        ));
+    }
+
+    #[rstest]
+    #[case::garbler(Role::Garbler)]
+    #[case::evaluator(Role::Evaluator)]
+    fn test_set_output_completes_output(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_output(10);
+        assert!(!view.is_committed(0..10));
+
+        view.set_output(0..10).unwrap();
+
+        assert!(view.is_committed(0..10));
+    }
+
+    #[rstest]
+    #[case::garbler(Role::Garbler)]
+    #[case::evaluator(Role::Evaluator)]
+    fn test_decode_output_after_preprocess(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_output(10);
+        // Decoding an output which is not preprocessed transfers no info.
+        view.decode(0..10).unwrap();
+        assert!(view.flush().decode_info.is_empty());
+
+        view.set_preprocessed(0..10).unwrap();
+
+        assert_eq!(
+            view.flush().decode_info.iter().collect::<Vec<_>>(),
+            vec![0..10]
+        );
+    }
+
+    #[rstest]
+    #[case::garbler(Role::Garbler)]
+    #[case::evaluator(Role::Evaluator)]
+    fn test_decode_input_is_role_specific(#[case] role: Role) {
+        // Only the other party's inputs can have their values decoded.
+        let mut view = new(role);
+        view.alloc_input(10);
+        match role {
+            Role::Garbler => view.mark_private(0..10).unwrap(),
+            Role::Evaluator => view.mark_blind(0..10).unwrap(),
+        }
+        view.decode(0..10).unwrap();
+        assert_eq!(
+            view.flush().decode_info.iter().collect::<Vec<_>>(),
+            vec![0..10]
+        );
+
+        let mut view = new(role);
+        view.alloc_input(10);
+        match role {
+            Role::Garbler => view.mark_blind(0..10).unwrap(),
+            Role::Evaluator => view.mark_private(0..10).unwrap(),
+        }
+        view.decode(0..10).unwrap();
+        assert!(view.flush().decode_info.is_empty());
+    }
+
+    #[test]
+    fn test_complete_flush_readies_evaluator_input_decode() {
+        let mut view = new(Role::Evaluator);
+
+        view.alloc_input(10);
+        view.mark_private(0..10).unwrap();
+        view.assign(0..10).unwrap();
+        view.commit(0..10).unwrap();
+        view.decode(0..10).unwrap();
+
+        // The input is not committed until the OT flush completes.
+        assert!(!view.is_committed(0..10));
+        view.complete_flush();
+
+        assert!(view.is_committed(0..10));
+        assert_eq!(view.flush().decode.iter().collect::<Vec<_>>(), vec![0..10]);
+    }
+
+    #[rstest]
+    #[case::garbler(Role::Garbler)]
+    #[case::evaluator(Role::Evaluator)]
+    fn test_commit_flush_partition(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_input(30);
+        view.mark_public(0..10).unwrap();
+        view.mark_private(10..20).unwrap();
+        view.mark_blind(20..30).unwrap();
+        view.assign(0..10).unwrap();
+        view.assign(10..20).unwrap();
+        view.commit(0..30).unwrap();
+
+        // Visible data is sent as MACs to the evaluator and blind data via
+        // OT, except on the evaluator where private data is received via OT.
+        let (macs, ot) = match role {
+            Role::Garbler => (
+                std::iter::once(0..20).collect::<Vec<_>>(),
+                std::iter::once(20..30).collect::<Vec<_>>(),
+            ),
+            Role::Evaluator => (
+                vec![0..10, 20..30],
+                std::iter::once(10..20).collect::<Vec<_>>(),
+            ),
+        };
+
+        assert_eq!(view.flush().macs.iter().collect::<Vec<_>>(), macs);
+        assert_eq!(view.flush().ot.iter().collect::<Vec<_>>(), ot);
+    }
+
+    #[rstest]
+    #[case::garbler(Role::Garbler)]
+    #[case::evaluator(Role::Evaluator)]
+    fn test_complete_flush_readies_output_decode(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_output(10);
+        view.set_preprocessed(0..10).unwrap();
+        view.decode(0..10).unwrap();
+        view.set_output(0..10).unwrap();
+
+        view.complete_flush();
+
+        assert_eq!(view.flush().decode.iter().collect::<Vec<_>>(), vec![0..10]);
+    }
+
+    #[rstest]
+    #[case::garbler(Role::Garbler)]
+    #[case::evaluator(Role::Evaluator)]
+    fn test_set_output_readies_decode_after_info_sent(#[case] role: Role) {
+        let mut view = new(role);
+
+        view.alloc_output(10);
+        view.set_preprocessed(0..10).unwrap();
+        view.decode(0..10).unwrap();
+        // Send the decode info before the output completes.
+        view.complete_flush();
+        assert!(view.flush().decode.is_empty());
+
+        view.set_output(0..10).unwrap();
+
+        assert_eq!(view.flush().decode.iter().collect::<Vec<_>>(), vec![0..10]);
     }
 }

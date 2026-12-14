@@ -16,7 +16,7 @@ pub mod prelude {
 
 use async_trait::async_trait;
 
-use mpz_memory_core::{Memory, MemoryType, Repr, Slice, View};
+use mpz_memory_core::{Memory, MemoryType, Repr, Slice, StaticSize, ToRaw, View};
 
 /// A virtual machine.
 pub trait Vm<T: MemoryType>:
@@ -35,6 +35,27 @@ where
 pub trait Callable<T: MemoryType> {
     /// Calls a function, returning the output.
     fn call_raw(&mut self, call: Call) -> Result<Slice>;
+
+    /// Allocates a raw output slice.
+    ///
+    /// The returned slice can be used as an input to other calls and later
+    /// produced by [`call_with_output_raw`](Self::call_with_output_raw).
+    fn alloc_output_raw(&mut self, size: usize) -> Result<Slice> {
+        let _ = size;
+        Err(VmError::call(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "output allocation is not supported by this VM",
+        )))
+    }
+
+    /// Calls a function using a preallocated output.
+    fn call_with_output_raw(&mut self, call: Call, output: Slice) -> Result<()> {
+        let _ = (call, output);
+        Err(VmError::call(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "explicit output calls are not supported by this VM",
+        )))
+    }
 }
 
 /// Extension trait for [`Callable`].
@@ -45,6 +66,22 @@ pub trait CallableExt<T: MemoryType>: Callable<T> {
         R: Repr<T>,
     {
         self.call_raw(call).map(R::from_raw)
+    }
+
+    /// Allocates a new output value.
+    fn alloc_output<R>(&mut self) -> Result<R>
+    where
+        R: Repr<T> + StaticSize<T>,
+    {
+        self.alloc_output_raw(R::SIZE).map(R::from_raw)
+    }
+
+    /// Calls a function using a preallocated output.
+    fn call_into<R>(&mut self, call: Call, output: R) -> Result<()>
+    where
+        R: ToRaw,
+    {
+        self.call_with_output_raw(call, output.to_raw())
     }
 }
 

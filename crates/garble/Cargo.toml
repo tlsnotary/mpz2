@@ -27,7 +27,6 @@ serio = { workspace = true }
 async-trait = { workspace = true }
 derive_builder = { workspace = true }
 futures = { workspace = true }
-hashbrown = { workspace = true }
 opaque-debug = { workspace = true }
 rand = { workspace = true }
 rangeset = { workspace = true, features = ["serde"] }
@@ -37,6 +36,7 @@ tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+aes = { workspace = true }
 criterion = { workspace = true, features = ["async_tokio"] }
 mpz-circuits = { workspace = true, features = ["aes"] }
 mpz-common = { workspace = true, features = ["test-utils", "ideal"] }

@@ -4,7 +4,7 @@ use mpz_common::{Context, Flush};
 use mpz_core::{Block, bitvec::BitVec};
 use mpz_ot::rcot::{RCOTReceiver, RCOTReceiverOutput};
 use mpz_vm_core::{
-    Call, Callable, Execute, Result as VmResult, VmError,
+    Call, CallError, Callable, Execute, Result as VmResult, VmError,
     memory::{DecodeFuture, Memory, Repr, Slice, View, binary::Binary, correlated::Mac},
 };
 use mpz_zk_core::{Prover as Core, ProverError, store::ProverStore};
@@ -305,13 +305,15 @@ where
     }
 }
 
-impl<OT> Callable<Binary> for Prover<OT>
+impl<OT> Prover<OT>
 where
     OT: RCOTReceiver<bool, Block>,
 {
-    fn call_raw(&mut self, call: Call) -> VmResult<Slice> {
-        let output = self.store.alloc_output(call.circ().outputs().len());
-
+    /// Queues a call for execution.
+    ///
+    /// `output` must already be validated by the caller: allocated as an
+    /// output and without another producer.
+    fn push_call(&mut self, call: Call, output: Slice) -> VmResult<()> {
         // Pre-register gate OTs up to the chunk window while calls are
         // submitted (the offline phase), so they can be materialized early.
         // `execute` tops the window up during execution (online).
@@ -339,7 +341,43 @@ where
 
         self.callstack.push((call, output));
 
+        Ok(())
+    }
+}
+
+impl<OT> Callable<Binary> for Prover<OT>
+where
+    OT: RCOTReceiver<bool, Block>,
+{
+    fn call_raw(&mut self, call: Call) -> VmResult<Slice> {
+        let output = self.alloc_output_raw(call.circ().outputs().len())?;
+        self.push_call(call, output)?;
         Ok(output)
+    }
+
+    fn alloc_output_raw(&mut self, size: usize) -> VmResult<Slice> {
+        Ok(self.store.alloc_output(size))
+    }
+
+    fn call_with_output_raw(&mut self, call: Call, output: Slice) -> VmResult<()> {
+        if call.circ().outputs().len() != output.len() {
+            return Err(VmError::call(CallError::OutputLength {
+                expected: call.circ().outputs().len(),
+                actual: output.len(),
+            }));
+        }
+
+        if !self.store.is_output(output) {
+            return Err(VmError::call(CallError::NotOutput));
+        }
+
+        // An output is the result of exactly one call; a second producer
+        // would make the dependency graph ambiguous.
+        if self.callstack.iter().any(|(_, queued)| *queued == output) {
+            return Err(VmError::call(CallError::DuplicateOutput));
+        }
+
+        self.push_call(call, output)
     }
 }
 
@@ -404,5 +442,134 @@ where
         Err(VmError::view(
             "marking as blind is not allowed for zk prover",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mpz_circuits::AES128;
+    use mpz_common::context::test_st_context;
+    use mpz_ot::ideal::rcot::{IdealRCOTReceiver, ideal_rcot};
+    use mpz_vm_core::{
+        Call, Vm,
+        memory::{
+            Array,
+            binary::{Binary, U8},
+            correlated::Delta,
+        },
+        prelude::*,
+    };
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+    use super::*;
+
+    fn new_prover() -> Prover<IdealRCOTReceiver> {
+        let mut rng = StdRng::seed_from_u64(0);
+        let delta = Delta::random(&mut rng);
+        let (_, ot) = ideal_rcot(rng.random(), delta.into_inner());
+        Prover::new(ProverConfig::default(), ot)
+    }
+
+    fn aes_call(a: Array<U8, 16>, b: Array<U8, 16>) -> Call {
+        Call::builder(AES128.clone()).arg(a).arg(b).build().unwrap()
+    }
+
+    #[test]
+    fn test_prover_is_vm() {
+        fn is_vm<T: Vm<Binary>>() {}
+        is_vm::<Prover<IdealRCOTReceiver>>();
+    }
+
+    #[test]
+    fn test_call_into_length_mismatch() {
+        let mut prover = new_prover();
+
+        let key: Array<U8, 16> = prover.alloc().unwrap();
+        let msg: Array<U8, 16> = prover.alloc().unwrap();
+        let output: Array<U8, 8> = prover.alloc_output().unwrap();
+
+        let err = prover.call_into(aes_call(key, msg), output).unwrap_err();
+
+        assert!(err.to_string().contains("output length mismatch"));
+    }
+
+    #[test]
+    fn test_call_into_rejects_non_output() {
+        let mut prover = new_prover();
+
+        let key: Array<U8, 16> = prover.alloc().unwrap();
+        let msg: Array<U8, 16> = prover.alloc().unwrap();
+
+        let err = prover.call_into(aes_call(key, msg), key).unwrap_err();
+
+        assert!(err.to_string().contains("not an allocated output"));
+    }
+
+    #[test]
+    fn test_call_into_rejects_duplicate_producer() {
+        let mut prover = new_prover();
+
+        let key: Array<U8, 16> = prover.alloc().unwrap();
+        let msg: Array<U8, 16> = prover.alloc().unwrap();
+        let output: Array<U8, 16> = prover.alloc_output().unwrap();
+
+        prover.call_into(aes_call(key, msg), output).unwrap();
+        let err = prover.call_into(aes_call(key, msg), output).unwrap_err();
+
+        assert!(err.to_string().contains("already has a producer"));
+    }
+
+    #[test]
+    fn test_call_into_queues_output() {
+        let mut prover = new_prover();
+
+        let key: Array<U8, 16> = prover.alloc().unwrap();
+        let msg: Array<U8, 16> = prover.alloc().unwrap();
+        let output: Array<U8, 16> = prover.alloc_output().unwrap();
+
+        prover.call_into(aes_call(key, msg), output).unwrap();
+        assert!(!prover.wants_execute());
+
+        prover.mark_public(key).unwrap();
+        prover.mark_public(msg).unwrap();
+        prover.assign(key, [0u8; 16]).unwrap();
+        prover.assign(msg, [42u8; 16]).unwrap();
+        prover.commit(key).unwrap();
+        prover.commit(msg).unwrap();
+
+        assert!(prover.wants_execute());
+    }
+
+    #[tokio::test]
+    async fn test_preprocess_is_noop() {
+        let mut prover = new_prover();
+        let (mut ctx, _) = test_st_context(1);
+
+        assert!(!prover.wants_preprocess());
+        prover.preprocess(&mut ctx).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_execute_with_uncommitted_inputs_is_ok() {
+        let mut prover = new_prover();
+        let (mut ctx, _) = test_st_context(1);
+
+        let key: Array<U8, 16> = prover.alloc().unwrap();
+        let msg: Array<U8, 16> = prover.alloc().unwrap();
+        let _output: Array<U8, 16> = prover.call(aes_call(key, msg)).unwrap();
+
+        assert!(!prover.wants_execute());
+        // A call which is not ready is left on the stack.
+        prover.execute(&mut ctx).await.unwrap();
+        assert!(!prover.wants_execute());
+    }
+
+    #[test]
+    fn test_get_macs_before_commit_errors() {
+        let mut prover = new_prover();
+
+        let input: Array<U8, 16> = prover.alloc().unwrap();
+
+        assert!(prover.get_macs(input).is_err());
     }
 }
