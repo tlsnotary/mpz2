@@ -48,7 +48,7 @@ impl PartialOrd for P256 {
 
 impl Ord for P256 {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.as_montgomery().cmp(other.0.as_montgomery())
+        self.canonical().cmp(&other.canonical())
     }
 }
 
@@ -202,13 +202,36 @@ mod tests {
     use rand::{RngExt, SeedableRng};
 
     use crate::tests::{
-        test_field_basic, test_field_bit_ops_lsb0, test_field_bit_ops_msb0,
-        test_field_compute_product_repeated,
+        test_field_axioms_random, test_field_basic, test_field_bit_ops_lsb0,
+        test_field_bit_ops_msb0, test_field_bit_roundtrip, test_field_canonical_bytes,
+        test_field_compute_product_repeated, test_field_double_inner_product, test_field_edges,
+        test_field_encoding_roundtrip, test_field_inner_product, test_field_ord_matches_canonical,
+        test_field_reference_arithmetic, test_field_serde_roundtrip, test_field_square,
     };
 
     #[test]
     fn test_p256_basic() {
         test_field_basic::<P256>();
+    }
+
+    #[test]
+    fn test_p256_square() {
+        test_field_square::<P256>();
+    }
+
+    #[test]
+    fn test_p256_axioms_random() {
+        test_field_axioms_random::<P256>();
+    }
+
+    #[test]
+    fn test_p256_inner_product() {
+        test_field_inner_product::<P256>();
+    }
+
+    #[test]
+    fn test_p256_double_inner_product() {
+        test_field_double_inner_product::<P256>();
     }
 
     #[test]
@@ -223,6 +246,26 @@ mod tests {
     }
 
     #[test]
+    fn test_p256_bit_roundtrip() {
+        test_field_bit_roundtrip::<P256>();
+    }
+
+    #[test]
+    fn test_p256_encoding_roundtrip() {
+        test_field_encoding_roundtrip::<P256>();
+    }
+
+    #[test]
+    fn test_p256_edges() {
+        test_field_edges::<P256>();
+    }
+
+    #[test]
+    fn test_p256_ord_matches_canonical() {
+        test_field_ord_matches_canonical::<P256>();
+    }
+
+    #[test]
     fn test_p256_serialize() {
         let mut rng = Prg::from_seed(Block::ZERO);
 
@@ -233,5 +276,69 @@ mod tests {
 
             assert_eq!(a, b);
         }
+    }
+
+    #[test]
+    fn test_p256_serde_roundtrip() {
+        test_field_serde_roundtrip::<P256>();
+    }
+
+    #[test]
+    fn test_p256_canonical_encoding() {
+        let modulus_le: [u8; 32] = P256Modulus::PARAMS
+            .modulus()
+            .as_ref()
+            .to_le_byte_array()
+            .into();
+        test_field_canonical_bytes::<P256>(&modulus_le);
+
+        let mut p_minus_one = modulus_le;
+        p_minus_one[0] -= 1;
+        let max = P256::try_from(p_minus_one).unwrap();
+        assert_eq!(max.to_le_bytes(), p_minus_one.to_vec());
+        assert_eq!(
+            max.to_be_bytes(),
+            p_minus_one.iter().rev().copied().collect::<Vec<_>>()
+        );
+
+        assert!(P256::try_from(modulus_le).is_err());
+        assert!(P256::try_from([0xffu8; 32]).is_err());
+    }
+
+    #[test]
+    fn test_p256_serde_rejects_noncanonical() {
+        let modulus_le: [u8; 32] = P256Modulus::PARAMS
+            .modulus()
+            .as_ref()
+            .to_le_byte_array()
+            .into();
+        let bad = bincode::serialize(&modulus_le).unwrap();
+        assert!(bincode::deserialize::<P256>(&bad).is_err());
+
+        let bad = bincode::serialize(&[0xffu8; 32]).unwrap();
+        assert!(bincode::deserialize::<P256>(&bad).is_err());
+
+        let mut p_minus_one = modulus_le;
+        p_minus_one[0] -= 1;
+        let good = bincode::serialize(&p_minus_one).unwrap();
+        let decoded: P256 = bincode::deserialize(&good).unwrap();
+        assert_eq!(decoded, P256::try_from(p_minus_one).unwrap());
+    }
+
+    #[test]
+    fn test_p256_reduction() {
+        let two_pow = P256::two_pow;
+        let expected = two_pow(224) - two_pow(192) - two_pow(96) + P256::one();
+        assert_eq!(two_pow(256), expected);
+    }
+
+    #[test]
+    fn test_p256_reference_arithmetic() {
+        let modulus_le: [u8; 32] = P256Modulus::PARAMS
+            .modulus()
+            .as_ref()
+            .to_le_byte_array()
+            .into();
+        test_field_reference_arithmetic::<P256>(&modulus_le);
     }
 }

@@ -34,8 +34,10 @@ cpufeatures.workspace = true
 rayon = ["dep:rayon"]
 
 [dev-dependencies]
+bincode.workspace = true
 ghash_rc.workspace = true
 criterion.workspace = true
+num-bigint.workspace = true
 
 [[bench]]
 name = "fields"
