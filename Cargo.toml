@@ -67,7 +67,7 @@ mpz-zk-core = { path = "crates/zk-core" }
 mpz-zk = { path = "crates/zk" }
 clmul = { path = "crates/clmul" }
 matrix-transpose = { path = "crates/matrix-transpose" }
-rangeset = { git = "https://github.com/tlsnotary/tlsn-utils", branch = "dev" }
+rangeset = { git = "https://github.com/tlsnotary/tlsn-utils", rev = "16f2cf5795af04bfad26f716910c321d270eddc4" }
 
 # rand
 rand_chacha = "0.10"
