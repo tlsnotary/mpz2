@@ -22,9 +22,9 @@ pub use test::{
 use crate::{ContextId, io::Io, mux::Mux, thread_pool::ThreadPool};
 
 /// Default maximum number of [`map`](Context::map) items processed
-/// concurrently, and with it the number of channels a `map` opens. Both parties
-/// must agree on this value, so it is a fixed constant rather than data- or
-/// timing-dependent.
+/// concurrently, and with it the number of reusable lane channels a context
+/// can open. Both parties must agree on this value, so it is a fixed constant
+/// rather than data- or timing-dependent.
 pub const DEFAULT_CONCURRENCY_LIMIT: usize = 32;
 
 /// A task execution context.
@@ -42,6 +42,13 @@ pub struct Context {
     mode: Mode,
     /// Sub-namespace counter incremented on each fork.
     fork_counter: u32,
+    /// Namespace for this context's reusable [`map`](Context::map) lanes,
+    /// allocated lazily on the first non-empty map.
+    map_lane_root: Option<ContextId>,
+    /// Reusable lane contexts, indexed by lane number. Lanes are opened lazily
+    /// and kept alive until this context is dropped so sequential `map` calls
+    /// can reuse them.
+    map_lanes: Vec<Option<Context>>,
 }
 
 enum Mode {
@@ -90,6 +97,8 @@ impl Context {
             io,
             mode: Mode::Single,
             fork_counter: 0,
+            map_lane_root: None,
+            map_lanes: Vec::new(),
         }
     }
 
@@ -109,6 +118,8 @@ impl Context {
                 concurrency_limit,
             },
             fork_counter: 0,
+            map_lane_root: None,
+            map_lanes: Vec::new(),
         }
     }
 
@@ -131,6 +142,8 @@ impl Context {
                 concurrency_limit: *concurrency_limit,
             },
             fork_counter: 0,
+            map_lane_root: None,
+            map_lanes: Vec::new(),
         })
     }
 
@@ -162,9 +175,14 @@ impl Context {
     ///
     /// Items are distributed round-robin over at most
     /// `concurrency_limit` *lanes*, each of which owns a single child context
-    /// and processes its items sequentially. The number of channels ever opened
-    /// is `min(items.len(), concurrency_limit)`, independent of the workload
-    /// size, and that is also the concurrency bound.
+    /// and processes its items sequentially. Lanes are owned by this context,
+    /// derived from a lane namespace allocated once on the first non-empty
+    /// `map`, and reused by subsequent `map` calls. A lane's channel is opened
+    /// lazily the first time the lane is used and stays open until this context
+    /// is dropped, so repeated `map` calls do not open new channels. The total
+    /// number of channels opened for this context is at most
+    /// `min(largest batch, concurrency_limit)`, and that is also the
+    /// concurrency bound.
     ///
     /// The lane assignment (`index % lanes`) and the order of items within a
     /// lane depend only on the item index, so both parties derive an identical
@@ -174,12 +192,13 @@ impl Context {
     ///
     /// # Requirements on `f`
     ///
-    /// Items may share a channel, so each invocation must consume exactly
-    /// the messages its counterpart produced — on every path, including
-    /// early returns. Items sharing a channel are not isolated from each
-    /// other: messages one item leaves unread are read by the next item on
-    /// that channel, and since they carry the same wire types this is not
-    /// detected.
+    /// Items may share a channel — both within one call and across sequential
+    /// calls on the same context, because lanes are reused — so each
+    /// invocation must consume exactly the messages its counterpart produced,
+    /// on every path, including early returns. Items sharing a channel are not
+    /// isolated from each other: messages one item leaves unread are read by
+    /// the next item (or the next `map` call) on that channel, and since they
+    /// carry the same wire types this is not detected.
     ///
     /// # Failure
     ///
@@ -207,15 +226,22 @@ impl Context {
         };
 
         let len = items.len();
+        // Consume one fork index per `map` call, including empty calls. Only
+        // the first non-empty call reserves that index for its lane namespace;
+        // later calls reuse the namespace's lanes. Advancing the counter on
+        // every call keeps the fork layout of subsequent join/try_join calls
+        // deterministic and identical on both peers.
+        let fork = self.next_fork();
         if len == 0 {
-            // Still consume a fork index so that both parties stay in sync.
-            let _ = self.next_fork();
             return Ok(Vec::new());
         }
 
-        let parent_id = self.next_fork();
-
         let lanes = len.min(concurrency_limit);
+        let lane_root = self.map_lane_root.get_or_insert(fork).clone();
+        if self.map_lanes.len() < lanes {
+            self.map_lanes.resize_with(lanes, || None);
+        }
+
         let mut queues: Vec<Vec<T>> = (0..lanes)
             .map(|_| Vec::with_capacity(len.div_ceil(lanes)))
             .collect();
@@ -223,16 +249,27 @@ impl Context {
             queues[i % lanes].push(item);
         }
 
-        // Open every lane's channel before spawning any task. `child` only
-        // opens the channel and never touches the wire, so this makes
+        // Open every missing lane's channel before spawning any task. `child`
+        // only opens the channel and never touches the wire, so this makes
         // channel-open failure atomic: either every lane starts, or none do.
-        // Interleaving open and spawn instead would let a later lane's
-        // open failure drop `tasks`, cancelling already-running earlier
+        // Existing lanes are left untouched, and any newly opened lanes stay
+        // in the pool. Interleaving open and spawn instead would let a later
+        // lane's open failure drop `tasks`, cancelling already-running earlier
         // lanes mid-message and desyncing the peer.
-        let mut ctxs = Vec::with_capacity(lanes);
         for lane in 0..lanes {
-            let lane = u32::try_from(lane).expect("lane count fits in u32");
-            ctxs.push(self.child(parent_id.child(lane))?);
+            if self.map_lanes[lane].is_none() {
+                let lane_index = u32::try_from(lane).expect("lane count fits in u32");
+                let ctx = self.child(lane_root.child(lane_index))?;
+                self.map_lanes[lane] = Some(ctx);
+            }
+        }
+
+        // Take the lanes out of the pool for the duration of this call; the
+        // tasks own them (they must be `'static` to run on a thread pool) and
+        // return them so subsequent `map` calls reuse the same channels.
+        let mut ctxs = Vec::with_capacity(lanes);
+        for slot in self.map_lanes.iter_mut().take(lanes) {
+            ctxs.push(slot.take().expect("lane was ensured above"));
         }
 
         let mut tasks = Vec::with_capacity(lanes);
@@ -243,18 +280,19 @@ impl Context {
                 for item in queue {
                     results.push(f(&mut ctx, item).await);
                 }
-                results
+                (results, ctx)
             }));
         }
 
         // Interleave lane outputs back into input order: lane `l`'s j-th
         // result corresponds to original index `l + j * lanes`, the mirror
-        // of how items were scattered into lanes above.
-        let mut iters: Vec<_> = future::join_all(tasks)
-            .await
-            .into_iter()
-            .map(Vec::into_iter)
-            .collect();
+        // of how items were scattered into lanes above. Return each lane's
+        // context to the pool for reuse.
+        let mut iters = Vec::with_capacity(lanes);
+        for (lane, (results, ctx)) in future::join_all(tasks).await.into_iter().enumerate() {
+            self.map_lanes[lane] = Some(ctx);
+            iters.push(results.into_iter());
+        }
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
             out.push(iters[i % lanes].next().expect("one result per item"));
