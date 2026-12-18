@@ -108,11 +108,12 @@ impl SessionBuilder {
     }
 
     /// Sets the maximum number of [`Context::map`] items processed
-    /// concurrently, bounding how many sub-channels are open at once.
+    /// concurrently, bounding how many reusable lane sub-channels a context
+    /// can open.
     ///
-    /// Both parties **must** configure the same limit so they open the same
-    /// sliding window of channels and stay in lockstep. The limit is clamped
-    /// to a minimum of `1`. Defaults to [`DEFAULT_CONCURRENCY_LIMIT`].
+    /// Both parties **must** configure the same limit so they derive the same
+    /// reusable lane layout and stay in lockstep. The limit is clamped to a
+    /// minimum of `1`. Defaults to [`DEFAULT_CONCURRENCY_LIMIT`].
     pub fn concurrency_limit(mut self, limit: usize) -> Self {
         self.concurrency_limit = limit.max(1);
         self
