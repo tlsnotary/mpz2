@@ -624,8 +624,18 @@ mod tests {
             .unwrap();
 
         let (res, ()) = futures::join!(ev.preprocess(&mut ctx_ev), async {
-            mock.send_circuit(&mut ctx_mock, AES128.clone())
+            ctx_mock
+                .try_join(
+                    |_ctx| Box::pin(async { Ok::<_, std::io::Error>(()) }),
+                    move |ctx| {
+                        Box::pin(async move {
+                            mock.send_circuit(ctx, AES128.clone()).await.unwrap();
+                            Ok::<_, std::io::Error>(())
+                        })
+                    },
+                )
                 .await
+                .unwrap()
                 .unwrap();
         });
         res.unwrap();
@@ -643,10 +653,20 @@ mod tests {
         .unwrap();
 
         let (res, ()) = futures::join!(ev.preprocess(&mut ctx_ev), async {
-            mock.send_circuit(&mut ctx_mock, AES128.clone())
+            ctx_mock
+                .try_join(
+                    |_ctx| Box::pin(async { Ok::<_, std::io::Error>(()) }),
+                    move |ctx| {
+                        Box::pin(async move {
+                            mock.send_circuit(ctx, AES128.clone()).await.unwrap();
+                            mock.send_link_label(ctx, 1).await;
+                            Ok::<_, std::io::Error>(())
+                        })
+                    },
+                )
                 .await
+                .unwrap()
                 .unwrap();
-            mock.send_link_label(&mut ctx_mock, 1).await;
         });
 
         let err = res.unwrap_err();
@@ -663,27 +683,34 @@ mod tests {
         let a: Array<U8, 16> = ev.alloc().unwrap();
         let b: Array<U8, 16> = ev.alloc().unwrap();
 
-        // The output is not pending, so no link label is expected.
+        // The outputs are not pending, so no link label is expected. Queue two
+        // calls so both share the same preprocessing lane stream.
+        let _: Array<U8, 16> = ev
+            .call(Call::builder(AES128.clone()).arg(a).arg(b).build().unwrap())
+            .unwrap();
         let _: Array<U8, 16> = ev
             .call(Call::builder(AES128.clone()).arg(a).arg(b).build().unwrap())
             .unwrap();
 
         let (res, ()) = futures::join!(ev.preprocess(&mut ctx_ev), async {
-            mock.send_circuit(&mut ctx_mock, AES128.clone())
+            ctx_mock
+                .try_join(
+                    |_ctx| Box::pin(async { Ok::<_, std::io::Error>(()) }),
+                    move |ctx| {
+                        Box::pin(async move {
+                            mock.send_circuit(ctx, AES128.clone()).await.unwrap();
+                            // Unsolicited: the evaluator does not read a label
+                            // for the first call, so it is the next message.
+                            mock.send_link_label(ctx, 1).await;
+                            Ok::<_, std::io::Error>(())
+                        })
+                    },
+                )
                 .await
+                .unwrap()
                 .unwrap();
-            // Unsolicited: the evaluator does not read a label here.
-            mock.send_link_label(&mut ctx_mock, 1).await;
         });
-        res.unwrap();
 
-        // The stale label is the next message on the wire, so the circuit of
-        // the following call cannot be decoded.
-        let _: Array<U8, 16> = ev
-            .call(Call::builder(AES128.clone()).arg(a).arg(b).build().unwrap())
-            .unwrap();
-
-        let (res, ()) = futures::join!(ev.preprocess(&mut ctx_ev), async {});
         assert!(res.is_err());
     }
 

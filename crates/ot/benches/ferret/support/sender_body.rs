@@ -35,7 +35,7 @@ pub fn bench_config() -> FerretConfig {
 /// Recorded data needed for deterministic ST replay.
 pub struct RecordedSender {
     /// Recorded bytes from receiver -> sender.
-    pub bytes: Vec<u8>,
+    pub bytes: RecordedMtData,
     /// Delta correlation.
     pub delta: Block,
     /// Seed for `IdealRCOTSender`.
@@ -144,7 +144,7 @@ pub async fn record_for_sender_st(seed: u64, ot_count: usize) -> RecordedSender 
 }
 
 /// Builds an ST replay context for the sender.
-pub fn replay_sender_st(recorded: Vec<u8>) -> Context {
+pub fn replay_sender_st(recorded: RecordedMtData) -> Context {
     replay_st_context(recorded, max_frame_length())
 }
 

@@ -36,7 +36,7 @@ pub(crate) fn evaluator() -> Evaluator<IdealCOTReceiver> {
 }
 
 /// Scripted garbler peer, used to drive an [`Evaluator`] by hand.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct MockGarbler {
     delta: Delta,
 }
@@ -75,7 +75,7 @@ impl MockGarbler {
 }
 
 /// Scripted evaluator peer, used to drive a [`Garbler`] by hand.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct MockEvaluator;
 
 impl MockEvaluator {
