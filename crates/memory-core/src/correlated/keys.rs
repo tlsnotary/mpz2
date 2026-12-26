@@ -30,15 +30,21 @@ impl Key {
     /// Adjusts the truth value of the corresponding MAC.
     #[inline]
     pub fn adjust(&mut self, adjust: bool, delta: &Delta) {
+        self.adjust_raw(adjust, delta);
+
+        // Setting LSB(key) == 0 to enable the prover to store the authenticated
+        // bit in LSB(MAC).
+        self.0.set_lsb(false);
+    }
+
+    /// Adjusts the key without clearing the LSB.
+    #[inline]
+    pub fn adjust_raw(&mut self, adjust: bool, delta: &Delta) {
         self.0 ^= if adjust {
             delta.as_block()
         } else {
             &Block::ZERO
         };
-
-        // Setting LSB(key) == 0 to enable the prover to store the authenticated
-        // bit in LSB(MAC).
-        self.0.set_lsb(false);
     }
 
     /// Returns a MAC for the given bit.
@@ -150,10 +156,7 @@ impl KeyStore {
     /// Creates a new key store.
     #[inline]
     pub fn new(delta: Delta) -> Self {
-        let mut public_one = Key(MAC_ONE ^ delta.as_block());
-        // By definition, LSB(public_one) == 0. We set it here again for
-        // expliciteness.
-        public_one.0.set_lsb(false);
+        let public_one = Key(MAC_ONE ^ delta.as_block());
         Self {
             keys: Store::default(),
             delta,
@@ -308,6 +311,25 @@ impl KeyStore {
         Ok(())
     }
 
+    /// Adjusts keys without clearing their LSBs.
+    pub fn adjust_raw(&mut self, slice: Slice, adjust: &BitSlice) -> Result<()> {
+        assert_eq!(
+            slice.size,
+            adjust.len(),
+            "bits are not the same length as the slice"
+        );
+
+        self.keys
+            .try_get_slice_mut(slice)?
+            .iter_mut()
+            .zip(adjust)
+            .for_each(|(key, adjust)| {
+                key.adjust_raw(*adjust, &self.delta);
+            });
+
+        Ok(())
+    }
+
     /// Verifies MACs, writing authenticated data back into the provided bit
     /// slice.
     ///
@@ -358,6 +380,40 @@ impl KeyStore {
 
         Ok(())
     }
+
+    /// Verifies MACs opened with explicit cleartext bits (no pointer bit).
+    pub fn verify_raw(&self, ranges: &RangeSet, bits: &mut BitSlice, proof: Hash) -> Result<()> {
+        assert_eq!(
+            ranges.len(),
+            bits.len(),
+            "ranges and bits are not the same length"
+        );
+
+        if ranges.is_empty() {
+            return Ok(());
+        }
+
+        let mut hasher = Hasher::new();
+        let mut idx = 0;
+        for range in ranges.iter() {
+            let slice = Slice::from_range_unchecked(range);
+            self.keys
+                .try_get(slice)?
+                .iter()
+                .zip(&bits[idx..idx + slice.size])
+                .for_each(|(key, value)| {
+                    let expected_mac = key.auth(*value, &self.delta);
+                    hasher.update(expected_mac.as_bytes());
+                });
+            idx += slice.size;
+        }
+
+        if hasher.finalize() != proof {
+            return Err(KeyStoreError::Verify);
+        }
+
+        Ok(())
+    }
 }
 
 /// Error for [`KeyStore`].
@@ -382,5 +438,94 @@ impl From<StoreError> for KeyStoreError {
             StoreError::Uninit(slice) => Self::Uninit(slice),
             StoreError::AlreadySet(slice) => Self::AlreadySet(slice),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mpz_core::Block;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+    use crate::Slice;
+
+    use super::*;
+
+    fn even_delta(rng: &mut StdRng) -> Delta {
+        let mut block: Block = rng.random();
+        block.set_lsb(false);
+        assert!(!block.lsb());
+        Delta::from_block_unchecked(block)
+    }
+
+    #[test]
+    fn test_adjust_raw_preserves_lsb_and_relation_with_even_delta() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let delta = even_delta(&mut rng);
+
+        let mut store = KeyStore::new(delta);
+        let keys = (0..64).map(|_| Key(rng.random())).collect::<Vec<_>>();
+        let slice = store.alloc_with(&keys);
+
+        let adjust = BitVec::from_iter((0..64).map(|_| rng.random::<bool>()));
+        store.adjust_raw(slice, &adjust).unwrap();
+
+        let adjusted = store.try_get(slice).unwrap();
+        for ((key, adjust), original) in adjusted.iter().zip(&adjust).zip(&keys) {
+            let adjust = *adjust;
+            let expected = if adjust {
+                *original.as_block() ^ *delta.as_block()
+            } else {
+                *original.as_block()
+            };
+            assert_eq!(key.as_block(), &expected);
+            assert_eq!(key.pointer(), expected.lsb());
+        }
+    }
+
+    #[test]
+    fn test_public_keys_with_even_delta() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let delta = even_delta(&mut rng);
+
+        let mut store = KeyStore::new(delta);
+        let slice = store.alloc(2);
+        store
+            .try_set_public(slice, &BitVec::from_iter([false, true]))
+            .unwrap();
+
+        let keys = store.try_get(slice).unwrap();
+        assert_eq!(keys[0].auth(false, &delta).as_block(), &MAC_ZERO);
+        assert_eq!(keys[1].auth(true, &delta).as_block(), &MAC_ONE);
+        assert_eq!(keys[1].as_block() ^ MAC_ONE, *delta.as_block());
+    }
+
+    #[test]
+    fn test_verify_raw_with_even_delta() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let delta = even_delta(&mut rng);
+
+        let mut store = KeyStore::new(delta);
+        let keys = (0..32).map(|_| Key(rng.random())).collect::<Vec<_>>();
+        let slice = store.alloc_with(&keys);
+        let bits = BitVec::from_iter((0..32).map(|_| rng.random::<bool>()));
+
+        let mut hasher = Hasher::new();
+        for (key, bit) in keys.iter().zip(bits.iter().by_vals()) {
+            hasher.update(key.auth(bit, &delta).as_bytes());
+        }
+        let proof = hasher.finalize();
+
+        let ranges = Slice::to_rangeset([slice]);
+        let mut opened = bits.clone();
+        store.verify_raw(&ranges, &mut opened, proof).unwrap();
+        assert_eq!(opened, bits);
+
+        let first = *bits.get(0).unwrap();
+        let mut wrong = bits;
+        wrong.set(0, !first);
+        assert!(matches!(
+            store.verify_raw(&ranges, &mut wrong, proof),
+            Err(KeyStoreError::Verify)
+        ));
     }
 }

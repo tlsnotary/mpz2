@@ -30,6 +30,8 @@ pub(crate) struct Triple {
     pub(crate) x: Block,
     pub(crate) y: Block,
     pub(crate) z: Block,
+    pub(crate) x_bit: bool,
+    pub(crate) y_bit: bool,
 }
 
 #[derive(Debug, Default)]
@@ -69,13 +71,18 @@ impl Check {
     ) -> Result<UV> {
         #[inline]
         fn compute_terms(triple: Triple, chi: Block) -> (Block, Block) {
-            let Triple { x, y, z } = triple;
+            let Triple {
+                x,
+                y,
+                z,
+                x_bit,
+                y_bit,
+            } = triple;
 
             let u = x.gfmul(y).gfmul(chi);
 
-            // (Note that the LSB of a MAC contains the authenticated bit).
-            let a_10 = if x.lsb() { y } else { Block::ZERO };
-            let a_11 = if y.lsb() { x } else { Block::ZERO };
+            let a_10 = if x_bit { y } else { Block::ZERO };
+            let a_11 = if y_bit { x } else { Block::ZERO };
             let v = (a_10 ^ a_11 ^ z).gfmul(chi);
 
             (u, v)
@@ -170,7 +177,7 @@ impl Check {
     ) -> Result<()> {
         #[inline]
         fn compute_term(triple: Triple, chi: Block, delta: &Block) -> Block {
-            let Triple { x, y, z } = triple;
+            let Triple { x, y, z, .. } = triple;
             let b = x.gfmul(y) ^ delta.gfmul(z);
             b.gfmul(chi)
         }
@@ -263,4 +270,162 @@ pub(crate) enum CheckError {
     SVole,
     #[error("invalid consistency check")]
     Invalid,
+}
+
+#[cfg(test)]
+mod tests {
+    use blake3::Hasher;
+    use mpz_core::{Block, bitvec::BitVec};
+    use mpz_memory_core::correlated::Delta;
+    use mpz_ot_core::{
+        ideal::rcot::IdealRCOT,
+        rcot::{RCOTReceiverOutput, RCOTSenderOutput},
+    };
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+    use super::*;
+
+    struct Fixture {
+        delta: Delta,
+        prover: Check,
+        verifier: Check,
+        svole_choices: Vec<bool>,
+        svole_ev: Vec<Block>,
+        svole_keys: Vec<Block>,
+    }
+
+    fn fixture(even_delta: bool, tamper_prover: bool) -> Fixture {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut delta_block: Block = rng.random();
+        if even_delta {
+            delta_block.set_lsb(false);
+        } else {
+            delta_block.set_lsb(true);
+        }
+        let delta = Delta::from_block_unchecked(delta_block);
+
+        let mut triples_p = Vec::new();
+        let mut triples_v = Vec::new();
+        let mut adjust = BitVec::new();
+
+        for (x, y) in [(false, false), (false, true), (true, false), (true, true)] {
+            let z = x & y;
+            let kx: Block = rng.random();
+            let ky: Block = rng.random();
+            let kz: Block = rng.random();
+
+            let mx = kx ^ if x { delta.as_block() } else { &Block::ZERO };
+            let my = ky ^ if y { delta.as_block() } else { &Block::ZERO };
+            let mz = kz ^ if z { delta.as_block() } else { &Block::ZERO };
+            let mz = if tamper_prover { mz ^ Block::ONE } else { mz };
+
+            triples_p.push(Triple {
+                x: mx,
+                y: my,
+                z: mz,
+                x_bit: x,
+                y_bit: y,
+            });
+            triples_v.push(Triple {
+                x: kx,
+                y: ky,
+                z: kz,
+                x_bit: false,
+                y_bit: false,
+            });
+            adjust.push(rng.random());
+        }
+
+        let mut prover = Check::default();
+        let mut verifier = Check::default();
+        let idx_p = prover.reserve(triples_p.len());
+        prover.write(idx_p, &triples_p, &adjust);
+        let idx_v = verifier.reserve(triples_v.len());
+        verifier.write(idx_v, &triples_v, &adjust);
+
+        let mut rcot = IdealRCOT::new(rng.random(), delta.into_inner());
+        rcot.alloc(128);
+        rcot.flush().unwrap();
+        let (
+            RCOTSenderOutput {
+                keys: svole_keys, ..
+            },
+            RCOTReceiverOutput {
+                choices: svole_choices,
+                msgs: svole_ev,
+                ..
+            },
+        ) = rcot.transfer(128).unwrap();
+
+        Fixture {
+            delta,
+            prover,
+            verifier,
+            svole_choices,
+            svole_ev,
+            svole_keys,
+        }
+    }
+
+    #[test]
+    fn test_check_accepts_even_delta() {
+        let mut f = fixture(true, false);
+        let mut prover_transcript = Hasher::default();
+        let mut verifier_transcript = Hasher::default();
+
+        let uv = f
+            .prover
+            .check_prover(&mut prover_transcript, &f.svole_choices, &f.svole_ev)
+            .unwrap();
+        f.verifier
+            .check_verifier(
+                &mut verifier_transcript,
+                f.delta.as_block(),
+                &f.svole_keys,
+                uv,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_check_accepts_odd_delta() {
+        let mut f = fixture(false, false);
+        let mut prover_transcript = Hasher::default();
+        let mut verifier_transcript = Hasher::default();
+
+        let uv = f
+            .prover
+            .check_prover(&mut prover_transcript, &f.svole_choices, &f.svole_ev)
+            .unwrap();
+        f.verifier
+            .check_verifier(
+                &mut verifier_transcript,
+                f.delta.as_block(),
+                &f.svole_keys,
+                uv,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_check_rejects_tampered_prover_with_even_delta() {
+        let mut f = fixture(true, true);
+        let mut prover_transcript = Hasher::default();
+        let mut verifier_transcript = Hasher::default();
+
+        let uv = f
+            .prover
+            .check_prover(&mut prover_transcript, &f.svole_choices, &f.svole_ev)
+            .unwrap();
+        let err = f
+            .verifier
+            .check_verifier(
+                &mut verifier_transcript,
+                f.delta.as_block(),
+                &f.svole_keys,
+                uv,
+            )
+            .unwrap_err();
+        assert!(matches!(err, CheckError::Invalid));
+    }
 }

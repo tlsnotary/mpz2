@@ -24,7 +24,19 @@ mod tests {
     #[tokio::test]
     async fn test_zk() {
         let mut rng = StdRng::seed_from_u64(0);
-        let delta = Delta::random(&mut rng);
+        run_zk(Delta::random(&mut rng)).await;
+    }
+
+    #[tokio::test]
+    async fn test_zk_even_delta() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut block: mpz_core::Block = rng.random();
+        block.set_lsb(false);
+        run_zk(Delta::from_block_unchecked(block)).await;
+    }
+
+    async fn run_zk(delta: Delta) {
+        let mut rng = StdRng::seed_from_u64(0);
         let (mut ctx_p, mut ctx_v) = test_st_context(8);
 
         let (ot_send, ot_recv) = ideal_rcot(rng.random(), delta.into_inner());

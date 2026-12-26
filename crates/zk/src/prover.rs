@@ -206,22 +206,28 @@ where
             let ready_calls: Vec<_> = batch
                 .into_iter()
                 .map(|(call, output)| {
-                    let input_macs = call
-                        .inputs()
-                        .iter()
-                        .flat_map(|input| {
-                            self.store.try_get_macs(*input).expect("macs should be set")
-                        })
-                        .copied()
-                        .collect::<Vec<_>>();
+                    let mut input_macs = Vec::new();
+                    let mut input_bits = Vec::new();
+                    for input in call.inputs() {
+                        input_macs.extend_from_slice(
+                            self.store.try_get_macs(*input).expect("macs should be set"),
+                        );
+                        input_bits.extend(
+                            self.store
+                                .try_get_bits(*input)
+                                .expect("bits should be set")
+                                .iter()
+                                .by_vals(),
+                        );
+                    }
                     let (circ, _) = call.into_parts();
 
-                    (circ, input_macs, output)
+                    (circ, input_macs, input_bits, output)
                 })
                 .collect();
 
             let mut tasks = Vec::with_capacity(ready_calls.len());
-            for (circ, input_macs, output) in ready_calls {
+            for (circ, input_macs, input_bits, output) in ready_calls {
                 let RCOTReceiverOutput {
                     choices: gate_masks,
                     msgs: gate_macs,
@@ -234,7 +240,7 @@ where
 
                 let execute = self
                     .core
-                    .execute(circ, &input_macs, &gate_masks, &gate_macs)
+                    .execute(circ, &input_macs, &input_bits, &gate_masks, &gate_macs)
                     .map_err(VmError::execute)?;
                 tasks.push((execute, output));
             }
@@ -255,9 +261,10 @@ where
                             }
                         }
 
-                        let output_macs = execute.finish().map_err(VmError::execute)?;
+                        let (output_macs, output_bits) =
+                            execute.finish().map_err(VmError::execute)?;
 
-                        Ok((output, output_macs))
+                        Ok((output, output_macs, output_bits))
                     })
                 })
                 .await
@@ -265,9 +272,9 @@ where
                 .into_iter()
                 .collect::<VmResult<Vec<_>>>()?;
 
-            for (output, output_macs) in outputs {
+            for (output, output_macs, output_bits) in outputs {
                 self.store
-                    .set_output_macs(output, &output_macs)
+                    .set_output_macs(output, &output_macs, &output_bits)
                     .map_err(VmError::memory)?;
             }
 

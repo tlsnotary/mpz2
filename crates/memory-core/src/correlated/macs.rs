@@ -248,6 +248,25 @@ impl MacStore {
 
         Ok((bits, hasher.finalize()))
     }
+
+    /// Proves MACs using separately supplied cleartext bits.
+    pub fn prove_with_bits(&self, ranges: &RangeSet, bits: BitVec) -> Result<(BitVec, Hash)> {
+        assert_eq!(
+            ranges.len(),
+            bits.len(),
+            "ranges and bits are not the same length"
+        );
+
+        let mut hasher = Hasher::new();
+        for range in ranges.iter() {
+            let slice = Slice::from_range_unchecked(range);
+            self.macs.try_get(slice)?.iter().for_each(|mac| {
+                hasher.update(mac.as_bytes());
+            });
+        }
+
+        Ok((bits, hasher.finalize()))
+    }
 }
 
 /// Error for [`MacStore`].
@@ -298,5 +317,32 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(bits, vec![true, false]);
+    }
+
+    #[test]
+    fn test_prove_with_bits() {
+        let mut store = MacStore::new();
+        let macs = vec![
+            Mac::from(Block::from([1u8; 16])),
+            Mac::from(Block::from([2u8; 16])),
+        ];
+        let slice = store.alloc_with(&macs);
+        let ranges = Slice::to_rangeset([slice]);
+        let bits = BitVec::from_iter([true, false]);
+
+        let (proved_bits, proof) = store.prove_with_bits(&ranges, bits.clone()).unwrap();
+        assert_eq!(proved_bits, bits);
+
+        let mut hasher = Hasher::new();
+        hasher.update(macs[0].as_bytes());
+        hasher.update(macs[1].as_bytes());
+        assert_eq!(proof, hasher.finalize());
+
+        let (pointer_bits, pointer_proof) = store.prove(&ranges).unwrap();
+        assert_eq!(pointer_proof, proof);
+        assert_eq!(
+            pointer_bits.iter().by_vals().collect::<Vec<_>>(),
+            macs.iter().map(|mac| mac.pointer()).collect::<Vec<_>>()
+        );
     }
 }

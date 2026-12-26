@@ -223,13 +223,15 @@ where
                     let key_y = self.keys[node_y.id()];
                     let mut key_z = self.gate_keys[*self.counter];
 
-                    key_z.adjust(adjust, &self.delta);
+                    key_z.adjust_raw(adjust, &self.delta);
 
                     self.keys[node_z.id()] = key_z;
                     self.triples.push(Triple {
                         x: key_x.into(),
                         y: key_y.into(),
                         z: key_z.into(),
+                        x_bit: false,
+                        y_bit: false,
                     });
                     self.adjust.push(adjust);
                     *self.counter += 1;
@@ -244,7 +246,7 @@ where
                     z: node_z,
                 } => {
                     let mut x = self.keys[node_x.id()];
-                    x.adjust(true, &self.delta);
+                    x.adjust_raw(true, &self.delta);
                     self.keys[node_z.id()] = x;
                 }
                 Gate::Id {

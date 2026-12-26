@@ -42,6 +42,7 @@ pub struct VerifierBench {
     // Prover-side inputs, used only by `check_setup` to run the untimed
     // execute.
     input_macs: Vec<Mac>,
+    input_bits: Vec<bool>,
     gate_macs: Vec<Mac>,
     gate_masks: Vec<bool>,
     delta: Delta,
@@ -60,17 +61,14 @@ impl VerifierBench {
         rcot.alloc(total_inputs);
         rcot.flush().unwrap();
         let (
-            RCOTSenderOutput { mut keys, .. },
+            RCOTSenderOutput { keys, .. },
             RCOTReceiverOutput {
-                msgs: mut macs,
+                msgs: macs,
                 choices,
                 ..
             },
         ) = rcot.transfer(total_inputs).unwrap();
-        keys.iter_mut().for_each(|key| key.set_lsb(false));
-        macs.iter_mut()
-            .zip(&choices)
-            .for_each(|(mac, &choice)| mac.set_lsb(choice));
+        let input_bits = choices.clone();
         let input_keys = Key::from_blocks(keys);
         let input_macs = Mac::from_blocks(macs);
 
@@ -112,6 +110,7 @@ impl VerifierBench {
                     .execute(
                         circuit.clone(),
                         &input_macs[input..input + inputs_per_circuit],
+                        &input_bits[input..input + inputs_per_circuit],
                         &gate_masks[gate..gate + and_count],
                         &gate_macs[gate..gate + and_count],
                     )
@@ -135,6 +134,7 @@ impl VerifierBench {
             svole_ev,
             adjustments,
             input_macs,
+            input_bits,
             gate_macs,
             gate_masks,
             delta,
@@ -176,6 +176,7 @@ impl VerifierBench {
                 .execute(
                     self.circuit.clone(),
                     &self.input_macs[input..input + self.inputs_per_circuit],
+                    &self.input_bits[input..input + self.inputs_per_circuit],
                     &self.gate_masks[gate..gate + self.and_count],
                     &self.gate_macs[gate..gate + self.and_count],
                 )
