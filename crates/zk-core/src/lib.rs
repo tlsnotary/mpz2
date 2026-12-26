@@ -13,10 +13,12 @@ pub use verifier::{Verifier, VerifierError};
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use aes::cipher::{BlockCipherEncrypt, KeyInit};
     use blake3::Hasher;
-    use mpz_circuits::AES128;
-    use mpz_core::bitvec::BitVec;
+    use mpz_circuits::{AES128, CircuitBuilder};
+    use mpz_core::{Block, bitvec::BitVec};
     use mpz_memory_core::{
         Array, FromRaw, MemoryExt, ToRaw, ViewExt,
         binary::{Binary, U8},
@@ -44,7 +46,19 @@ mod tests {
     #[test]
     fn test_zk() {
         let mut rng = StdRng::seed_from_u64(0);
-        let delta = Delta::random(&mut rng);
+        run_zk(Delta::random(&mut rng));
+    }
+
+    #[test]
+    fn test_zk_even_delta() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut block: Block = rng.random();
+        block.set_lsb(false);
+        run_zk(Delta::from_block_unchecked(block));
+    }
+
+    fn run_zk(delta: Delta) {
+        let mut rng = StdRng::seed_from_u64(0);
         let mut prover_transcript = Hasher::default();
         let mut verifier_transcript = Hasher::default();
 
@@ -124,6 +138,22 @@ mod tests {
         input_macs.extend_from_slice(prover_store.try_get_macs(key_p.to_raw()).unwrap());
         input_macs.extend_from_slice(prover_store.try_get_macs(msg_p.to_raw()).unwrap());
 
+        let mut input_bits = Vec::new();
+        input_bits.extend(
+            prover_store
+                .try_get_bits(key_p.to_raw())
+                .unwrap()
+                .iter()
+                .by_vals(),
+        );
+        input_bits.extend(
+            prover_store
+                .try_get_bits(msg_p.to_raw())
+                .unwrap()
+                .iter()
+                .by_vals(),
+        );
+
         let mut input_keys = Vec::new();
         input_keys.extend_from_slice(verifier_store.try_get_keys(key_v.to_raw()).unwrap());
         input_keys.extend_from_slice(verifier_store.try_get_keys(msg_v.to_raw()).unwrap());
@@ -144,7 +174,13 @@ mod tests {
         let gate_macs = Mac::from_blocks(gate_macs);
 
         let mut prover_exec = prover
-            .execute(AES128.clone(), &input_macs, &gate_masks, &gate_macs)
+            .execute(
+                AES128.clone(),
+                &input_macs,
+                &input_bits,
+                &gate_masks,
+                &gate_macs,
+            )
             .unwrap();
         let mut verifier_exec = verifier
             .execute(AES128.clone(), &input_keys, &gate_keys)
@@ -155,7 +191,7 @@ mod tests {
             verifier_consumer.next(adjust);
         }
 
-        let output_macs = prover_exec.finish().unwrap();
+        let (output_macs, output_bits) = prover_exec.finish().unwrap();
         let output_keys = verifier_exec.finish().unwrap();
 
         assert!(prover.wants_check());
@@ -182,7 +218,7 @@ mod tests {
             .unwrap();
 
         prover_store
-            .set_output_macs(ct_p.to_raw(), &output_macs)
+            .set_output_macs(ct_p.to_raw(), &output_macs, &output_bits)
             .unwrap();
         verifier_store
             .set_output_keys(ct_v.to_raw(), &output_keys)
@@ -204,5 +240,97 @@ mod tests {
 
         assert_eq!(out_p, expected_ct);
         assert_eq!(out_v, expected_ct);
+    }
+
+    #[test]
+    fn test_zk_inv_xor_and_even_delta() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut delta_block: Block = rng.random();
+        delta_block.set_lsb(false);
+        let delta = Delta::from_block_unchecked(delta_block);
+
+        let mut builder = CircuitBuilder::new();
+        let a = builder.add_input();
+        let b = builder.add_input();
+        let and = builder.add_and_gate(a, b);
+        let inv = builder.add_inv_gate(a);
+        let xor = builder.add_xor_gate(inv, b);
+        builder.add_output(and);
+        builder.add_output(xor);
+        let circ = Arc::new(builder.build().unwrap());
+
+        let input_bits = vec![true, true];
+        let input_keys = (0..2)
+            .map(|_| Key::from(rng.random::<Block>()))
+            .collect::<Vec<_>>();
+        let input_macs = input_keys
+            .iter()
+            .zip(&input_bits)
+            .map(|(key, &bit)| key.auth(bit, &delta))
+            .collect::<Vec<_>>();
+
+        let mut rcot = IdealRCOT::new(rng.random(), delta.into_inner());
+        rcot.alloc(circ.and_count());
+        rcot.flush().unwrap();
+        let (
+            RCOTSenderOutput {
+                keys: gate_keys, ..
+            },
+            RCOTReceiverOutput {
+                choices: gate_masks,
+                msgs: gate_macs,
+                ..
+            },
+        ) = rcot.transfer(circ.and_count()).unwrap();
+        let gate_keys = Key::from_blocks(gate_keys);
+        let gate_macs = Mac::from_blocks(gate_macs);
+
+        let mut prover = Prover::default();
+        let mut verifier = Verifier::new(delta);
+        let mut prover_exec = prover
+            .execute(
+                circ.clone(),
+                &input_macs,
+                &input_bits,
+                &gate_masks,
+                &gate_macs,
+            )
+            .unwrap();
+        let mut verifier_exec = verifier
+            .execute(circ.clone(), &input_keys, &gate_keys)
+            .unwrap();
+        let mut consumer = verifier_exec.consumer();
+        for adjust in prover_exec.iter() {
+            consumer.next(adjust);
+        }
+        let (output_macs, output_bits) = prover_exec.finish().unwrap();
+        let output_keys = verifier_exec.finish().unwrap();
+
+        let bits = output_bits.iter().by_vals().collect::<Vec<_>>();
+        assert_eq!(bits, vec![true, true]);
+        for ((key, mac), bit) in output_keys.iter().zip(&output_macs).zip(&bits) {
+            assert_eq!(key.auth(*bit, &delta), *mac);
+        }
+
+        rcot.alloc(128);
+        rcot.flush().unwrap();
+        let (
+            RCOTSenderOutput {
+                keys: svole_keys, ..
+            },
+            RCOTReceiverOutput {
+                choices: svole_choices,
+                msgs: svole_ev,
+                ..
+            },
+        ) = rcot.transfer(128).unwrap();
+        let mut prover_transcript = Hasher::default();
+        let mut verifier_transcript = Hasher::default();
+        let uv = prover
+            .check(&mut prover_transcript, &svole_choices, &svole_ev)
+            .unwrap();
+        verifier
+            .check(&mut verifier_transcript, &svole_keys, uv)
+            .unwrap();
     }
 }

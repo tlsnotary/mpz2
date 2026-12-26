@@ -33,6 +33,7 @@ pub struct ProverBench {
     and_count: usize,
     inputs_per_circuit: usize,
     input_macs: Vec<Mac>,
+    input_bits: Vec<bool>,
     gate_macs: Vec<Mac>,
     gate_masks: Vec<bool>,
     input_keys: Vec<Key>,
@@ -55,17 +56,14 @@ impl ProverBench {
         rcot.alloc(total_inputs);
         rcot.flush().unwrap();
         let (
-            RCOTSenderOutput { mut keys, .. },
+            RCOTSenderOutput { keys, .. },
             RCOTReceiverOutput {
-                msgs: mut macs,
+                msgs: macs,
                 choices,
                 ..
             },
         ) = rcot.transfer(total_inputs).unwrap();
-        keys.iter_mut().for_each(|key| key.set_lsb(false));
-        macs.iter_mut()
-            .zip(&choices)
-            .for_each(|(mac, &choice)| mac.set_lsb(choice));
+        let input_bits = choices.clone();
         let input_keys = Key::from_blocks(keys);
         let input_macs = Mac::from_blocks(macs);
 
@@ -100,6 +98,7 @@ impl ProverBench {
             and_count,
             inputs_per_circuit,
             input_macs,
+            input_bits,
             gate_macs,
             gate_masks,
             input_keys,
@@ -120,6 +119,7 @@ impl ProverBench {
                 .execute(
                     self.circuit.clone(),
                     &self.input_macs[input..input + self.inputs_per_circuit],
+                    &self.input_bits[input..input + self.inputs_per_circuit],
                     &self.gate_masks[gate..gate + self.and_count],
                     &self.gate_macs[gate..gate + self.and_count],
                 )
@@ -143,6 +143,7 @@ impl ProverBench {
                 .execute(
                     self.circuit.clone(),
                     &self.input_macs[input..input + self.inputs_per_circuit],
+                    &self.input_bits[input..input + self.inputs_per_circuit],
                     &self.gate_masks[gate..gate + self.and_count],
                     &self.gate_macs[gate..gate + self.and_count],
                 )

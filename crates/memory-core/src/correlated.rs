@@ -85,6 +85,15 @@ impl Delta {
         Self(value)
     }
 
+    /// Creates a new Delta without forcing the pointer bit to 1.
+    ///
+    /// This is intended for protocols that do not rely on the LSB pointer
+    /// encoding and for tests of such protocols.
+    #[inline]
+    pub fn from_block_unchecked(value: Block) -> Self {
+        Self(value)
+    }
+
     /// Generate a random block using the provided RNG
     #[inline]
     pub fn random<R: Rng + CryptoRng + ?Sized>(rng: &mut R) -> Self {

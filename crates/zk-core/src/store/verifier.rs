@@ -134,7 +134,8 @@ impl VerifierStore {
         let mut i = 0;
         for range in view.commit.iter() {
             let slice = Slice::from_range_unchecked(range);
-            self.key_store.adjust(slice, &adjust[i..i + slice.len()])?;
+            self.key_store
+                .adjust_raw(slice, &adjust[i..i + slice.len()])?;
             i += slice.len();
         }
 
@@ -144,7 +145,7 @@ impl VerifierStore {
         // Verify MAC proofs.
         i = 0;
         if let Some((mut bits, proof)) = mac_proof {
-            self.key_store.verify(&view.prove, &mut bits, proof)?;
+            self.key_store.verify_raw(&view.prove, &mut bits, proof)?;
             for range in view.prove.iter() {
                 let slice = Slice::from_range_unchecked(range);
                 self.data_store.try_set(slice, &bits[i..i + slice.len()])?;

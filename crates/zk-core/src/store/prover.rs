@@ -67,6 +67,13 @@ impl ProverStore {
         self.mac_store.try_get(slice).map_err(Error::from)
     }
 
+    pub fn try_get_bits(&self, slice: Slice) -> Result<BitVec> {
+        self.data_store
+            .try_get(slice)
+            .map(|bits| bits.to_bitvec())
+            .map_err(Error::from)
+    }
+
     /// Sets input MACs.
     pub fn set_macs(&mut self, masks: &BitSlice, macs: &[Mac]) -> Result<()> {
         if masks.len() != macs.len() {
@@ -89,11 +96,7 @@ impl ProverStore {
 
             self.mask_store.try_set(slice, &masks[i..i + slice.len()])?;
             self.mac_store.try_set(slice, &macs[i..i + slice.len()])?;
-
-            let data = self.data_store.try_get(slice)?;
-            // Adjust so that the LSB of a MAC contains the value of the
-            // authenticated bit.
-            self.mac_store.adjust(slice, data)?;
+            let _ = self.data_store.try_get(slice)?;
 
             i += slice.len();
         }
@@ -101,13 +104,10 @@ impl ProverStore {
         Ok(())
     }
 
-    pub fn set_output_macs(&mut self, slice: Slice, macs: &[Mac]) -> Result<()> {
+    pub fn set_output_macs(&mut self, slice: Slice, macs: &[Mac], bits: &BitSlice) -> Result<()> {
         self.view.set_output(slice.to_range())?;
         self.mac_store.try_set(slice, macs)?;
-
-        // (Note: LSBs of MACs contain the value of the authenticated bit).
-        let data = BitVec::from_iter(macs.iter().map(|mac| mac.pointer()));
-        self.data_store.try_set(slice, &data)?;
+        self.data_store.try_set(slice, bits)?;
 
         Ok(())
     }
@@ -139,7 +139,16 @@ impl ProverStore {
         transcript.update(&adjust.as_raw_slice().as_bytes()[..adjust_len.div_ceil(8)]);
 
         let mac_proof = if !self.view.flush().prove.is_empty() {
-            Some(self.mac_store.prove(&self.view.flush().prove)?)
+            let mut prove_bits = BitVec::new();
+            for range in self.view.flush().prove.iter() {
+                let slice = Slice::from_range_unchecked(range);
+                let data = self.data_store.try_get(slice)?;
+                prove_bits.extend_from_bitslice(data);
+            }
+            Some(
+                self.mac_store
+                    .prove_with_bits(&self.view.flush().prove, prove_bits)?,
+            )
         } else {
             None
         };

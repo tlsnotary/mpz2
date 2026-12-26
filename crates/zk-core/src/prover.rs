@@ -22,6 +22,7 @@ impl Prover {
         &mut self,
         circ: Arc<Circuit>,
         input_macs: &'a [Mac],
+        input_bits: &'a [bool],
         gate_masks: &'a [bool],
         gate_macs: &'a [Mac],
     ) -> Result<ProverExecute> {
@@ -29,6 +30,12 @@ impl Prover {
             return Err(ErrorRepr::InputMacCount {
                 expected: circ.inputs().len(),
                 actual: input_macs.len(),
+            }
+            .into());
+        } else if input_bits.len() != circ.inputs().len() {
+            return Err(ErrorRepr::InputBitCount {
+                expected: circ.inputs().len(),
+                actual: input_bits.len(),
             }
             .into());
         } else if gate_masks.len() != circ.and_count() {
@@ -50,6 +57,7 @@ impl Prover {
         Ok(ProverExecute::new(
             circ,
             input_macs.to_vec(),
+            input_bits.to_vec(),
             gate_masks.to_vec(),
             gate_macs.to_vec(),
             self.check.clone(),
@@ -91,6 +99,7 @@ impl Prover {
 pub struct ProverExecute {
     circ: Arc<Circuit>,
     macs: Vec<Mac>,
+    bits: Vec<bool>,
     triples: Vec<Triple>,
     adjust: BitVec,
     gate_masks: Vec<bool>,
@@ -106,15 +115,19 @@ impl ProverExecute {
     fn new(
         circ: Arc<Circuit>,
         macs: Vec<Mac>,
+        input_bits: Vec<bool>,
         gate_masks: Vec<bool>,
         gate_macs: Vec<Mac>,
         check: Arc<Mutex<Check>>,
         check_idx: usize,
     ) -> Self {
         let and_count = circ.and_count();
+        let mut bits = input_bits;
+        bits.resize(circ.feed_count(), false);
         Self {
             circ,
             macs,
+            bits,
             triples: Vec::default(),
             adjust: BitVec::default(),
             gate_masks,
@@ -136,6 +149,7 @@ impl ProverExecute {
         // Allocate space for all the MACs.
         self.macs
             .resize_with(self.circ.feed_count(), Default::default);
+        self.bits.resize(self.circ.feed_count(), false);
 
         if self.triples.capacity() < self.circ.and_count() {
             self.triples.reserve_exact(self.circ.and_count());
@@ -150,6 +164,7 @@ impl ProverExecute {
 
         ProverIter {
             macs: &mut self.macs,
+            bits: &mut self.bits,
             gate_masks: &self.gate_masks,
             gate_macs: &self.gate_macs,
             gates: self.circ.gates().iter(),
@@ -160,7 +175,7 @@ impl ProverExecute {
         }
     }
 
-    pub fn finish(self) -> Result<Vec<Mac>> {
+    pub fn finish(self) -> Result<(Vec<Mac>, BitVec)> {
         if self.counter != self.and_count {
             return Err(ErrorRepr::Incomplete.into());
         }
@@ -171,7 +186,8 @@ impl ProverExecute {
             .unwrap()
             .write(self.check_idx, &self.triples, &self.adjust);
 
-        Ok(self.macs[self.circ.outputs()].to_vec())
+        let output_bits = BitVec::from_iter(self.bits[self.circ.outputs()].iter().copied());
+        Ok((self.macs[self.circ.outputs()].to_vec(), output_bits))
     }
 }
 
@@ -179,6 +195,7 @@ impl ProverExecute {
 #[must_use = "iterator does nothing unless consumed"]
 pub struct ProverIter<'a, I> {
     macs: &'a mut [Mac],
+    bits: &'a mut [bool],
     gate_masks: &'a [bool],
     gate_macs: &'a [Mac],
     gates: I,
@@ -202,26 +219,28 @@ where
                     let mac_x = self.macs[x.id()];
                     let mac_y = self.macs[y.id()];
                     self.macs[z.id()] = mac_x + mac_y;
+                    let bit_x = self.bits[x.id()];
+                    let bit_y = self.bits[y.id()];
+                    self.bits[z.id()] = bit_x ^ bit_y;
                 }
                 Gate::And { x, y, z } => {
                     let mac_x = self.macs[x.id()];
                     let mac_y = self.macs[y.id()];
-                    let mut mac_z = self.gate_macs[*self.counter];
+                    let mac_z = self.gate_macs[*self.counter];
+                    let bit_x = self.bits[x.id()];
+                    let bit_y = self.bits[y.id()];
 
-                    // By convention, the LSB of a MAC must contain the value of
-                    // the authenticated bit. The verifier
-                    // must set LSB(key) == 0 and LSB(delta)
-                    // == 1.
-                    let w_z = mac_x.pointer() & mac_y.pointer();
-                    mac_z.set_pointer(w_z);
-
+                    let w_z = bit_x & bit_y;
                     let adjust = self.gate_masks[*self.counter] ^ w_z;
 
                     self.macs[z.id()] = mac_z;
+                    self.bits[z.id()] = w_z;
                     self.triples.push(Triple {
                         x: mac_x.into(),
                         y: mac_y.into(),
                         z: mac_z.into(),
+                        x_bit: bit_x,
+                        y_bit: bit_y,
                     });
                     self.adjust.push(adjust);
                     *self.counter += 1;
@@ -235,13 +254,12 @@ where
                     return Some(adjust);
                 }
                 Gate::Inv { x, z } => {
-                    let mut mac = self.macs[x.id()];
-                    mac.set_pointer(!mac.pointer());
-                    self.macs[z.id()] = mac;
+                    self.macs[z.id()] = self.macs[x.id()];
+                    self.bits[z.id()] = !self.bits[x.id()];
                 }
                 Gate::Id { x, z } => {
-                    let mac = self.macs[x.id()];
-                    self.macs[z.id()] = mac;
+                    self.macs[z.id()] = self.macs[x.id()];
+                    self.bits[z.id()] = self.bits[x.id()];
                 }
             }
         }
@@ -258,6 +276,8 @@ pub struct ProverError(#[from] ErrorRepr);
 enum ErrorRepr {
     #[error("incorrect number of input MACs: expected {expected}, actual {actual}")]
     InputMacCount { expected: usize, actual: usize },
+    #[error("incorrect number of input bits: expected {expected}, actual {actual}")]
+    InputBitCount { expected: usize, actual: usize },
     #[error("incorrect number of gate masks: expected {expected}, actual {actual}")]
     GateMaskCount { expected: usize, actual: usize },
     #[error("incorrect number of gate MACs: expected {expected}, actual {actual}")]
