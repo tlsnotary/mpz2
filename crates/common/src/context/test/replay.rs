@@ -75,11 +75,10 @@ impl AsyncWrite for ReplayDuplex {
 ///
 /// * `recorded` - The recorded bytes to replay.
 /// * `max_frame_length` - Maximum frame size in bytes.
-pub fn replay_st_context(recorded: Vec<u8>, max_frame_length: usize) -> Context {
-    Context::from_io(Io::from_io_with_limit(
-        ReplayDuplex::new(recorded),
-        max_frame_length,
-    ))
+pub fn replay_st_context(recorded: RecordedMtData, max_frame_length: usize) -> Context {
+    let mux = ReplayTestMux::new(recorded, Some(max_frame_length));
+    let session = SessionBuilder::default().cooperative().build(mux).unwrap();
+    session.new_context().unwrap()
 }
 
 // ============================================================================

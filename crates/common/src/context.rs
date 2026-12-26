@@ -5,10 +5,7 @@ mod test;
 
 use std::sync::Arc;
 
-use futures::{
-    AsyncRead, AsyncWrite,
-    future::{self, BoxFuture, Either},
-};
+use futures::future::{self, BoxFuture, Either};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use test::{
@@ -38,8 +35,15 @@ pub const DEFAULT_CONCURRENCY_LIMIT: usize = 32;
 /// [`map`]: Self::map
 pub struct Context {
     id: ContextId,
+    /// Default stream for this context.
     io: Io,
-    mode: Mode,
+    /// Mux used to open this context's stream and to fork child streams.
+    mux: Arc<dyn Mux + Send + Sync>,
+    /// Pool for parallel execution; `None` runs sub-tasks cooperatively on the
+    /// caller's future.
+    pool: Option<ThreadPool>,
+    /// Maximum number of [`map`](Context::map) items processed concurrently.
+    concurrency_limit: usize,
     /// Sub-namespace counter incremented on each fork.
     fork_counter: u32,
     /// Namespace for this context's reusable [`map`](Context::map) lanes,
@@ -49,19 +53,6 @@ pub struct Context {
     /// and kept alive until this context is dropped so sequential `map` calls
     /// can reuse them.
     map_lanes: Vec<Option<Context>>,
-}
-
-enum Mode {
-    Single,
-    Multi {
-        mux: Arc<dyn Mux + Send + Sync>,
-        /// Pool for parallel execution; `None` runs sub-tasks cooperatively
-        /// on the caller's future.
-        pool: Option<ThreadPool>,
-        /// Maximum number of [`map`](Context::map) items processed
-        /// concurrently.
-        concurrency_limit: usize,
-    },
 }
 
 impl std::fmt::Debug for Context {
@@ -74,35 +65,39 @@ impl std::fmt::Debug for Context {
 }
 
 impl Context {
-    /// Creates a new context backed by a single I/O channel.
+    /// Creates a new cooperative context from a mux.
     ///
-    /// Sub-tasks spawned via [`join`], [`try_join`], [`map`] etc. share the
-    /// channel and run **sequentially** in the order given. For parallel
-    /// execution, build a [`Session`](crate::Session) and use
-    /// [`Session::new_context`](crate::Session::new_context) instead.
+    /// The root stream is opened from `mux`. Sub-tasks spawned via [`join`],
+    /// [`try_join`], etc. are polled cooperatively on the caller's thread and
+    /// use additional streams from the same mux. [`map`](Context::map) is
+    /// sequential by default; configure a [`Session`](crate::Session) with a
+    /// higher concurrency limit for cooperative map lanes.
     ///
     /// [`join`]: Self::join
     /// [`try_join`]: Self::try_join
-    /// [`map`]: Self::map
-    pub fn new_single_threaded<I>(io: I) -> Self
+    pub fn new_single_threaded<M>(mux: M) -> Result<Self, std::io::Error>
     where
-        I: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
+        M: Mux + Send + Sync + 'static,
     {
-        Self::from_io(Io::from_io(io))
-    }
+        let id = ContextId::default();
+        let mux: Arc<dyn Mux + Send + Sync> = Arc::new(mux);
+        let io = mux.open(id.as_ref())?;
 
-    pub(crate) fn from_io(io: Io) -> Self {
-        Self {
-            id: ContextId::default(),
-            io,
-            mode: Mode::Single,
-            fork_counter: 0,
-            map_lane_root: None,
-            map_lanes: Vec::new(),
-        }
+        Ok(Self::new_with_mux(id, io, mux, None, 1))
     }
 
     pub(crate) fn for_session(
+        id: ContextId,
+        mux: Arc<dyn Mux + Send + Sync>,
+        pool: Option<ThreadPool>,
+        concurrency_limit: usize,
+    ) -> Result<Self, std::io::Error> {
+        let io = mux.open(id.as_ref())?;
+
+        Ok(Self::new_with_mux(id, io, mux, pool, concurrency_limit))
+    }
+
+    fn new_with_mux(
         id: ContextId,
         io: Io,
         mux: Arc<dyn Mux + Send + Sync>,
@@ -112,11 +107,9 @@ impl Context {
         Self {
             id,
             io,
-            mode: Mode::Multi {
-                mux,
-                pool,
-                concurrency_limit,
-            },
+            mux,
+            pool,
+            concurrency_limit,
             fork_counter: 0,
             map_lane_root: None,
             map_lanes: Vec::new(),
@@ -124,27 +117,14 @@ impl Context {
     }
 
     fn child(&self, id: ContextId) -> Result<Self, ContextError> {
-        let Mode::Multi {
-            mux,
-            pool,
-            concurrency_limit,
-        } = &self.mode
-        else {
-            unreachable!("child() called on a single-channel context");
-        };
-        let io = mux.open(id.as_ref()).map_err(ContextError::mux)?;
-        Ok(Self {
+        let io = self.mux.open(id.as_ref()).map_err(ContextError::mux)?;
+        Ok(Self::new_with_mux(
             id,
             io,
-            mode: Mode::Multi {
-                mux: mux.clone(),
-                pool: pool.clone(),
-                concurrency_limit: *concurrency_limit,
-            },
-            fork_counter: 0,
-            map_lane_root: None,
-            map_lanes: Vec::new(),
-        })
+            self.mux.clone(),
+            self.pool.clone(),
+            self.concurrency_limit,
+        ))
     }
 
     fn next_fork(&mut self) -> ContextId {
@@ -210,22 +190,23 @@ impl Context {
         T: Send + 'static,
         R: Send + 'static,
     {
-        let (pool, concurrency_limit) = match &self.mode {
-            Mode::Single => {
-                let mut results = Vec::with_capacity(items.len());
-                for item in items {
-                    results.push(f(self, item).await);
-                }
-                return Ok(results);
-            }
-            Mode::Multi {
-                pool,
-                concurrency_limit,
-                ..
-            } => (pool.clone(), *concurrency_limit),
-        };
-
         let len = items.len();
+
+        // A context with a concurrency limit of one has no lanes to reuse:
+        // `map` runs sequentially on this context's own stream. Empty calls
+        // still consume a fork index to keep peers in sync.
+        if self.concurrency_limit <= 1 {
+            if len == 0 {
+                let _ = self.next_fork();
+                return Ok(Vec::new());
+            }
+            let mut results = Vec::with_capacity(len);
+            for item in items {
+                results.push(f(self, item).await);
+            }
+            return Ok(results);
+        }
+
         // Consume one fork index per `map` call, including empty calls. Only
         // the first non-empty call reserves that index for its lane namespace;
         // later calls reuse the namespace's lanes. Advancing the counter on
@@ -236,12 +217,13 @@ impl Context {
             return Ok(Vec::new());
         }
 
-        let lanes = len.min(concurrency_limit);
+        let lanes = len.min(self.concurrency_limit);
         let lane_root = self.map_lane_root.get_or_insert(fork).clone();
         if self.map_lanes.len() < lanes {
             self.map_lanes.resize_with(lanes, || None);
         }
 
+        let pool = self.pool.clone();
         let mut queues: Vec<Vec<T>> = (0..lanes)
             .map(|_| Vec::with_capacity(len.div_ceil(lanes)))
             .collect();
@@ -308,14 +290,8 @@ impl Context {
         RA: Send + 'static,
         RB: Send + 'static,
     {
-        if matches!(self.mode, Mode::Single) {
-            let ra = a(self).await;
-            let rb = b(self).await;
-            return Ok((ra, rb));
-        }
-
         let parent_id = self.next_fork();
-        let pool = self.pool().cloned();
+        let pool = self.pool.clone();
         let mut ctx_a = self.child(parent_id.child(0))?;
         let mut ctx_b = self.child(parent_id.child(1))?;
 
@@ -338,17 +314,8 @@ impl Context {
         RB: Send + 'static,
         E: Send + 'static,
     {
-        if matches!(self.mode, Mode::Single) {
-            return Ok(async {
-                let ra = a(self).await?;
-                let rb = b(self).await?;
-                Ok((ra, rb))
-            }
-            .await);
-        }
-
         let parent_id = self.next_fork();
-        let pool = self.pool().cloned();
+        let pool = self.pool.clone();
         let mut ctx_a = self.child(parent_id.child(0))?;
         let mut ctx_b = self.child(parent_id.child(1))?;
 
@@ -373,18 +340,8 @@ impl Context {
         RC: Send + 'static,
         E: Send + 'static,
     {
-        if matches!(self.mode, Mode::Single) {
-            return Ok(async {
-                let ra = a(self).await?;
-                let rb = b(self).await?;
-                let rc = c(self).await?;
-                Ok((ra, rb, rc))
-            }
-            .await);
-        }
-
         let parent_id = self.next_fork();
-        let pool = self.pool().cloned();
+        let pool = self.pool.clone();
         let mut ctx_a = self.child(parent_id.child(0))?;
         let mut ctx_b = self.child(parent_id.child(1))?;
         let mut ctx_c = self.child(parent_id.child(2))?;
@@ -414,19 +371,8 @@ impl Context {
         RD: Send + 'static,
         E: Send + 'static,
     {
-        if matches!(self.mode, Mode::Single) {
-            return Ok(async {
-                let ra = a(self).await?;
-                let rb = b(self).await?;
-                let rc = c(self).await?;
-                let rd = d(self).await?;
-                Ok((ra, rb, rc, rd))
-            }
-            .await);
-        }
-
         let parent_id = self.next_fork();
-        let pool = self.pool().cloned();
+        let pool = self.pool.clone();
         let mut ctx_a = self.child(parent_id.child(0))?;
         let mut ctx_b = self.child(parent_id.child(1))?;
         let mut ctx_c = self.child(parent_id.child(2))?;
@@ -437,14 +383,6 @@ impl Context {
         let task_c = run(pool.as_ref(), async move { c(&mut ctx_c).await });
         let task_d = run(pool.as_ref(), async move { d(&mut ctx_d).await });
         Ok(future::try_join4(task_a, task_b, task_c, task_d).await)
-    }
-
-    fn pool(&self) -> Option<&ThreadPool> {
-        if let Mode::Multi { pool, .. } = &self.mode {
-            pool.as_ref()
-        } else {
-            None
-        }
     }
 }
 
@@ -472,5 +410,98 @@ pub struct ContextError {
 impl ContextError {
     fn mux(source: std::io::Error) -> Self {
         Self { source }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::executor::block_on;
+    use serio::{SinkExt, StreamExt};
+
+    use super::*;
+    use crate::{mux::test_framed_mux, session::SessionBuilder};
+
+    #[test]
+    fn test_single_threaded_opens_root_stream() {
+        let (mux_a, mux_b) = test_framed_mux(8);
+        let mut a = Context::new_single_threaded(mux_a).unwrap();
+        let mut b = Context::new_single_threaded(mux_b).unwrap();
+
+        block_on(async {
+            a.io_mut().send(42u32).await.unwrap();
+            let value: u32 = b.io_mut().next().await.unwrap().unwrap();
+            assert_eq!(value, 42);
+        });
+    }
+
+    #[test]
+    fn test_try_join_forks_distinct_child_streams() {
+        let (mux, _peer) = test_framed_mux(8);
+        let mut ctx = Context::new_single_threaded(mux).unwrap();
+        let parent_id = ctx.id().clone();
+
+        let (a, b) = block_on(ctx.try_join(
+            |ctx| Box::pin(async move { Ok::<_, std::io::Error>(ctx.id().clone()) }),
+            |ctx| Box::pin(async move { Ok::<_, std::io::Error>(ctx.id().clone()) }),
+        ))
+        .unwrap()
+        .unwrap();
+
+        let fork_id = parent_id.child(0);
+        assert_eq!(a, fork_id.child(0));
+        assert_eq!(b, fork_id.child(1));
+        assert_ne!(a, b);
+        assert_eq!(ctx.fork_counter, 1);
+    }
+
+    #[test]
+    fn test_map_with_one_lane_does_not_fork() {
+        let (mux, _peer) = test_framed_mux(8);
+        let mut ctx = Context::new_single_threaded(mux).unwrap();
+
+        let results = block_on(ctx.map(vec![1u32, 2, 3], |_ctx, item| {
+            Box::pin(async move { item * 2 })
+        }))
+        .unwrap();
+
+        assert_eq!(results, vec![2, 4, 6]);
+        assert_eq!(ctx.fork_counter, 0);
+    }
+
+    #[test]
+    fn test_map_with_multiple_lanes_forks() {
+        let (mux, _peer) = test_framed_mux(8);
+        let session = SessionBuilder::default()
+            .cooperative()
+            .concurrency_limit(2)
+            .build(mux)
+            .unwrap();
+        let mut ctx = session.new_context().unwrap();
+
+        let results = block_on(ctx.map(vec![1u32, 2, 3, 4], |_ctx, item| {
+            Box::pin(async move { item * 2 })
+        }))
+        .unwrap();
+
+        assert_eq!(results, vec![2, 4, 6, 8]);
+        assert_eq!(ctx.fork_counter, 1);
+    }
+
+    #[test]
+    fn test_nested_fork_uses_child_namespace() {
+        let (mux, _peer) = test_framed_mux(8);
+        let mut ctx = Context::new_single_threaded(mux).unwrap();
+        let root_id = ctx.id().clone();
+
+        let first_fork = ctx.next_fork();
+        assert_eq!(first_fork, root_id.child(0));
+
+        let second_fork = ctx.next_fork();
+        assert_eq!(second_fork, root_id.child(1));
+        assert_ne!(first_fork, second_fork);
+
+        let mut child = ctx.child(first_fork.clone()).unwrap();
+        assert_eq!(child.fork_counter, 0);
+        assert_eq!(child.next_fork(), first_fork.child(0));
     }
 }

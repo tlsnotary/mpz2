@@ -68,30 +68,31 @@ impl AsyncWrite for RecordingDuplex {
     }
 }
 
-/// Creates a pair of single-threaded contexts where writes from ctx_1 to ctx_0
+/// Creates a pair of cooperative contexts where writes from ctx_1 to ctx_0
 /// are recorded.
 ///
-/// Returns `(ctx_0, ctx_1, recorded)` where `recorded` contains all bytes
-/// written by ctx_1. This is useful for recording protocol messages for replay
-/// in isolated benchmarks.
-///
-/// Note: Unlike `test_st_context`, this uses framed byte transport instead of
-/// memory channels, which may have slightly different performance
-/// characteristics.
-pub fn recording_st_context(io_buffer: usize) -> (Context, Context, Arc<Mutex<Vec<u8>>>) {
-    let (io_0, io_1) = tokio::io::duplex(io_buffer);
-
-    let recorded = Arc::new(Mutex::new(Vec::new()));
-    let recording_io_1 = RecordingDuplex::new(io_1, recorded.clone());
+/// Returns `(ctx_0, ctx_1, recorded)` where `recorded` contains the bytes
+/// written by ctx_1 on each logical channel. This is useful for recording
+/// protocol messages for replay in isolated benchmarks.
+pub fn recording_st_context(io_buffer: usize) -> (Context, Context, Arc<Mutex<RecordedMtData>>) {
+    let (mux_0, mux_1, recorded) = recording_test_mux(io_buffer, None);
+    let session_0 = SessionBuilder::default()
+        .cooperative()
+        .build(mux_0)
+        .unwrap();
+    let session_1 = SessionBuilder::default()
+        .cooperative()
+        .build(mux_1)
+        .unwrap();
 
     (
-        Context::new_single_threaded(io_0.compat()),
-        Context::new_single_threaded(recording_io_1),
+        session_0.new_context().unwrap(),
+        session_1.new_context().unwrap(),
         recorded,
     )
 }
 
-/// Creates a pair of single-threaded contexts with a custom frame limit where
+/// Creates a pair of cooperative contexts with a custom frame limit where
 /// writes from ctx_1 to ctx_0 are recorded.
 ///
 /// Like [`recording_st_context`], but allows setting a custom maximum frame
@@ -104,15 +105,20 @@ pub fn recording_st_context(io_buffer: usize) -> (Context, Context, Arc<Mutex<Ve
 pub fn recording_st_context_with_limit(
     io_buffer: usize,
     max_frame_length: usize,
-) -> (Context, Context, Arc<Mutex<Vec<u8>>>) {
-    let (io_0, io_1) = tokio::io::duplex(io_buffer);
-
-    let recorded = Arc::new(Mutex::new(Vec::new()));
-    let recording_io_1 = RecordingDuplex::new(io_1, recorded.clone());
+) -> (Context, Context, Arc<Mutex<RecordedMtData>>) {
+    let (mux_0, mux_1, recorded) = recording_test_mux(io_buffer, Some(max_frame_length));
+    let session_0 = SessionBuilder::default()
+        .cooperative()
+        .build(mux_0)
+        .unwrap();
+    let session_1 = SessionBuilder::default()
+        .cooperative()
+        .build(mux_1)
+        .unwrap();
 
     (
-        Context::from_io(Io::from_io_with_limit(io_0.compat(), max_frame_length)),
-        Context::from_io(Io::from_io_with_limit(recording_io_1, max_frame_length)),
+        session_0.new_context().unwrap(),
+        session_1.new_context().unwrap(),
         recorded,
     )
 }
@@ -124,10 +130,27 @@ pub fn recording_st_context_with_limit(
 /// Recorded data for multi-threaded context replay.
 ///
 /// Stores bytes recorded from each channel, keyed by context ID.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecordedMtData {
     /// Recorded bytes per channel.
     pub channels: HashMap<Vec<u8>, Vec<u8>>,
+}
+
+impl RecordedMtData {
+    /// Returns the total number of recorded bytes across all channels.
+    pub fn len(&self) -> usize {
+        self.channels.values().map(Vec::len).sum()
+    }
+
+    /// Returns `true` if no bytes were recorded.
+    pub fn is_empty(&self) -> bool {
+        self.channels.values().all(Vec::is_empty)
+    }
+
+    /// Clears all recorded bytes.
+    pub fn clear(&mut self) {
+        self.channels.clear();
+    }
 }
 
 /// Shared state for recording test mux.

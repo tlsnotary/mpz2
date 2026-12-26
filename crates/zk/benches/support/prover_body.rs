@@ -120,7 +120,7 @@ pub async fn run_protocol_record_verifier_st(
 }
 
 /// Records verifier->prover messages for ST prover replay.
-pub async fn record_for_prover_st(circuit_count: usize, seed: u64) -> Vec<u8> {
+pub async fn record_for_prover_st(circuit_count: usize, seed: u64) -> RecordedMtData {
     let (mut ctx_p, mut ctx_v, recorded) =
         recording_st_context_with_limit(1024 * 1024, max_frame_length(&AES128, circuit_count));
     run_protocol_record_verifier_st(&mut ctx_p, &mut ctx_v, circuit_count, seed).await;
@@ -128,7 +128,7 @@ pub async fn record_for_prover_st(circuit_count: usize, seed: u64) -> Vec<u8> {
 }
 
 /// Builds an ST replay context for the prover.
-pub fn replay_prover_st(recorded: Vec<u8>, circuit_count: usize) -> Context {
+pub fn replay_prover_st(recorded: RecordedMtData, circuit_count: usize) -> Context {
     replay_st_context(recorded, max_frame_length(&AES128, circuit_count))
 }
 

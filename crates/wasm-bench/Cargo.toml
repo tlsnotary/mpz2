@@ -100,3 +100,7 @@ path = "benches/garble-core/garble.rs"
 [[bench]]
 name = "garble_core_evaluate"
 path = "benches/garble-core/evaluate.rs"
+
+[[bench]]
+name = "common_context"
+path = "benches/common/context.rs"

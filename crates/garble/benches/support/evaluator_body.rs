@@ -113,7 +113,7 @@ pub async fn record_for_evaluator_st(
     circuit: Arc<Circuit>,
     circuit_count: usize,
     seed: u64,
-) -> Vec<u8> {
+) -> RecordedMtData {
     // ctx_1 (garbler) is recorded, ctx_0 (evaluator) receives
     let (mut ctx_ev, mut ctx_gb, recorded) =
         recording_st_context_with_limit(1024 * 1024, max_frame_length(&circuit, circuit_count));
@@ -124,7 +124,7 @@ pub async fn record_for_evaluator_st(
 
 /// Builds an ST replay context for the evaluator.
 pub fn replay_evaluator_st(
-    recorded: Vec<u8>,
+    recorded: RecordedMtData,
     circuit: Arc<Circuit>,
     circuit_count: usize,
 ) -> Context {

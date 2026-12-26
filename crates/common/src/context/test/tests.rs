@@ -18,6 +18,7 @@ use crate::{
 use super::{
     recording::{recording_mt_context, recording_st_context},
     replay::replay_mt_context,
+    test_st_context,
 };
 
 type OpenedIds = Arc<Mutex<Vec<Vec<u8>>>>;
@@ -155,8 +156,58 @@ async fn test_recording_st_context() {
     assert_eq!(msg2, vec![1, 2, 3, 4]);
 
     // Verify something was recorded
-    let recorded_bytes = recorded.lock().unwrap();
-    assert!(!recorded_bytes.is_empty(), "should have recorded bytes");
+    let recorded_data = recorded.lock().unwrap();
+    assert!(
+        !recorded_data.channels.is_empty(),
+        "should have recorded channels"
+    );
+    let total_bytes: usize = recorded_data.channels.values().map(Vec::len).sum();
+    assert!(total_bytes > 0, "should have recorded bytes");
+}
+
+#[tokio::test]
+async fn test_st_try_join_concurrent() {
+    let (mut ctx_0, mut ctx_1) = test_st_context(32);
+
+    // Each branch sends before receiving. If the branches were sequential on
+    // one stream, both peers would block in their first branch forever.
+    let (result_0, result_1) = futures::join!(
+        ctx_0.try_join(
+            |ctx| {
+                Box::pin(async move {
+                    ctx.io_mut().send(1u8).await?;
+                    let value: u8 = ctx.io_mut().expect_next().await?;
+                    Ok::<_, std::io::Error>(value)
+                })
+            },
+            |ctx| {
+                Box::pin(async move {
+                    let value: u8 = ctx.io_mut().expect_next().await?;
+                    ctx.io_mut().send(2u8).await?;
+                    Ok::<_, std::io::Error>(value)
+                })
+            },
+        ),
+        ctx_1.try_join(
+            |ctx| {
+                Box::pin(async move {
+                    let value: u8 = ctx.io_mut().expect_next().await?;
+                    ctx.io_mut().send(2u8).await?;
+                    Ok::<_, std::io::Error>(value)
+                })
+            },
+            |ctx| {
+                Box::pin(async move {
+                    ctx.io_mut().send(1u8).await?;
+                    let value: u8 = ctx.io_mut().expect_next().await?;
+                    Ok::<_, std::io::Error>(value)
+                })
+            },
+        )
+    );
+
+    assert_eq!(result_0.unwrap().unwrap(), (2, 1));
+    assert_eq!(result_1.unwrap().unwrap(), (1, 2));
 }
 
 #[tokio::test]
@@ -183,7 +234,10 @@ async fn test_recording_determinism() {
     // Verify recordings are identical
     let bytes_a = recorded_a.lock().unwrap();
     let bytes_b = recorded_b.lock().unwrap();
-    assert_eq!(*bytes_a, *bytes_b, "recordings should be deterministic");
+    assert_eq!(
+        bytes_a.channels, bytes_b.channels,
+        "recordings should be deterministic"
+    );
 }
 
 #[tokio::test]

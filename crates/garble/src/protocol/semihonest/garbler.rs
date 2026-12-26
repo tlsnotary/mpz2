@@ -621,7 +621,20 @@ mod tests {
             .unwrap();
 
         let (res, _) = futures::join!(gb.preprocess(&mut ctx_gb), async {
-            mock.receive_circuit(&mut ctx_mock, &AES128).await.unwrap();
+            let circ = AES128.clone();
+            ctx_mock
+                .try_join(
+                    |_ctx| Box::pin(async { Ok::<_, std::io::Error>(()) }),
+                    move |ctx| {
+                        Box::pin(async move {
+                            mock.receive_circuit(ctx, &circ).await.unwrap();
+                            Ok::<_, std::io::Error>(())
+                        })
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
         });
         res.unwrap();
 
@@ -637,8 +650,21 @@ mod tests {
         .unwrap();
 
         let (res, label) = futures::join!(gb.preprocess(&mut ctx_gb), async {
-            mock.receive_circuit(&mut ctx_mock, &AES128).await.unwrap();
-            mock.receive_link_label(&mut ctx_mock).await
+            let circ = AES128.clone();
+            let (_, label) = ctx_mock
+                .try_join(
+                    |_ctx| Box::pin(async { Ok::<_, std::io::Error>(()) }),
+                    move |ctx| {
+                        Box::pin(async move {
+                            mock.receive_circuit(ctx, &circ).await.unwrap();
+                            Ok::<_, std::io::Error>(mock.receive_link_label(ctx).await)
+                        })
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            label
         });
         res.unwrap();
 
