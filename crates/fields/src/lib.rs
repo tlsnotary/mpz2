@@ -747,7 +747,7 @@ mod tests {
             assert_eq!(to_big(-x), expected_neg);
 
             // Inverse via Fermat's little theorem (the modulus is prime).
-            let actual_inv = x.inverse().map(&to_big);
+            let actual_inv = x.inverse().map(to_big);
             let expected_inv = if x_big == zero_big {
                 None
             } else {
