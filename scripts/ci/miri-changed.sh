@@ -29,7 +29,7 @@ paths=(
     Cargo.toml
     Cargo.lock
     scripts/ci/miri-changed.sh
-    .github/workflows/rust.yml
+    .github/workflows/miri.yml
 )
 
 if [ -n "$(git -C "$root" diff --name-only "$base"...HEAD -- "${paths[@]}")" ]; then

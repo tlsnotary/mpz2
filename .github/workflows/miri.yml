@@ -1,0 +1,108 @@
+name: Miri
+
+on:
+  schedule:
+    # Daily exhaustive Miri run. The changes job skips the expensive job unless
+    # a Miri-relevant commit landed since the last successful scheduled run.
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      miri:
+        description: "Run Miri"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  changes:
+    name: "Detect Miri-relevant changes"
+    runs-on: ubuntu-latest
+    outputs:
+      miri: ${{ steps.detect.outputs.miri }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Scheduled runs diff against the last successful scheduled run's commit
+      # so no relevant commit is missed if a nightly run fails or is delayed.
+      # Manual runs always report true; an empty/unknown base also falls back
+      # to true in miri-changed.sh.
+      - id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            base=$(gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/miri.yml/runs?event=schedule&status=success&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // empty' || true)
+          else
+            base=""
+          fi
+          echo "miri=$(./scripts/ci/miri-changed.sh "$base")" >> "$GITHUB_OUTPUT"
+
+  miri:
+    needs: changes
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.miri) ||
+      (github.event_name == 'schedule' && needs.changes.outputs.miri == 'true')
+    name: "Test with Miri"
+    runs-on: ubuntu-latest
+    env:
+      # blake3's build.rs cross-compiles NEON asm for aarch64, which requires
+      # a C cross-compiler the runner doesn't have. Miri can't meaningfully
+      # interpret the asm anyway, so force the pure-Rust path by setting the
+      # env var blake3 probes for its `no_neon` cargo feature.
+      CARGO_FEATURE_NO_NEON: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      # The `alloca` crate (a dev-dependency pulled in via criterion) has a
+      # build script that cross-compiles C, which needs an aarch64 C compiler
+      # for the aarch64 Miri target.
+      - name: Install aarch64 cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Install Miri
+        run: |
+          rustup toolchain install nightly --component miri
+          rustup override set nightly
+          cargo miri setup
+
+      - name: Test with Miri on x86_64
+        run: cargo miri test -p clmul -p matrix-transpose -p mpz-fields --target x86_64-unknown-linux-gnu
+
+      - name: Test with Miri on aarch64
+        run: cargo miri test -p clmul -p matrix-transpose -p mpz-fields --target aarch64-unknown-linux-gnu
+
+  notify:
+    name: "Notify on Miri failure"
+    needs: [changes, miri]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NOTIFY_USER: ${{ vars.MIRI_NOTIFY_USER || 'themighty1' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Miri workflow failure"
+          body=$(printf 'Miri failed.\n\nRun: %s\nCommit: `%s`\nTrigger: `%s`\nPing: @%s' \
+            "$RUN_URL" "$GITHUB_SHA" "$GITHUB_EVENT_NAME" "$NOTIFY_USER")
+          existing=$(gh issue list --state open --search "\"$title\" in:title" \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body" --assignee "$NOTIFY_USER" ||
+              gh issue create --title "$title" --body "$body"
+          fi
