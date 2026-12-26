@@ -1243,6 +1243,7 @@ dependencies = [
  "mpz-circuits",
  "mpz-common",
  "mpz-core",
+ "mpz-memory-core",
  "mpz-ot",
  "mpz-vm-core",
  "mpz-zk-core",

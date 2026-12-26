@@ -27,6 +27,7 @@ rand_chacha = { workspace = true }
 
 [dev-dependencies]
 mpz-circuits = { workspace = true, features = ["aes"] }
+mpz-memory-core = { workspace = true, features = ["test-utils"] }
 mpz-ot-core = { workspace = true, features = ["test-utils"] }
 rand = { workspace = true }
 criterion = { workspace = true }
