@@ -6,6 +6,9 @@ edition = "2024"
 [lints]
 workspace = true
 
+[features]
+test-utils = []
+
 [dependencies]
 mpz-core = { workspace = true }
 blake3 = { workspace = true }

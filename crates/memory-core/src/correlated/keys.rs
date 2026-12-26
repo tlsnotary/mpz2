@@ -458,6 +458,12 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "delta must be non-zero")]
+    fn test_from_block_unchecked_rejects_zero() {
+        let _ = Delta::from_block_unchecked(Block::ZERO);
+    }
+
+    #[test]
     fn test_adjust_raw_preserves_lsb_and_relation_with_even_delta() {
         let mut rng = StdRng::seed_from_u64(0);
         let delta = even_delta(&mut rng);

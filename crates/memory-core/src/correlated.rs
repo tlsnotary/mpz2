@@ -87,10 +87,12 @@ impl Delta {
 
     /// Creates a new Delta without forcing the pointer bit to 1.
     ///
-    /// This is intended for protocols that do not rely on the LSB pointer
-    /// encoding and for tests of such protocols.
+    /// This is intended for tests and protocols that do not rely on the LSB
+    /// pointer encoding. Panics if `value` is zero.
+    #[cfg(any(test, feature = "test-utils"))]
     #[inline]
     pub fn from_block_unchecked(value: Block) -> Self {
+        assert_ne!(value, Block::ZERO, "delta must be non-zero");
         Self(value)
     }
 
